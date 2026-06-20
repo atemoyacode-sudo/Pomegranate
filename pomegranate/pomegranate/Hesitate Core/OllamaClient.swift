@@ -1,0 +1,332 @@
+import Foundation
+import os
+
+struct OllamaClient {
+    static let defaultEndpoint = URL(string: "http://127.0.0.1:11434")!
+    private static let logger = Logger(subsystem: "dev.pomegranate.prototype", category: "Ollama")
+
+    let endpoint: URL
+    private let session: URLSession
+
+    init(endpoint: URL = defaultEndpoint, session: URLSession = .shared) {
+        self.endpoint = endpoint
+        self.session = session
+    }
+
+    func models() async throws -> [OllamaModel] {
+        var request = URLRequest(url: endpoint.appending(path: "api/tags"))
+        request.timeoutInterval = 8
+        let (data, response) = try await session.data(for: request)
+        try validate(response: response, data: data)
+        return try JSONDecoder().decode(TagsResponse.self, from: data).models
+    }
+
+    func chat(model: String, messages: [OllamaChatMessage]) async throws -> String {
+        do {
+            return try await nonStreamingChat(
+                model: model,
+                messages: messages,
+                format: .responseSchema
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            Self.logger.notice(
+                "Ollama structured chat failed; retrying without schema. error=\(error.localizedDescription, privacy: .public)"
+            )
+            do {
+                return try await nonStreamingChat(
+                    model: model,
+                    messages: messages,
+                    format: nil
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                Self.logger.notice(
+                    "Ollama non-streaming chat failed; falling back to streaming chat. error=\(error.localizedDescription, privacy: .public)"
+                )
+                return try await streamingChat(model: model, messages: messages, format: nil)
+            }
+        }
+    }
+
+    private func streamingChat(
+        model: String,
+        messages: [OllamaChatMessage],
+        format: JSONValue?
+    ) async throws -> String {
+        let request = try makeChatRequest(
+            model: model,
+            messages: messages,
+            stream: true,
+            format: format
+        )
+        let startedAt = Date()
+        let (bytes, response) = try await session.bytes(for: request)
+        try validate(response: response)
+
+        var content = ""
+        var firstChunkAt: Date?
+
+        for try await line in bytes.lines {
+            guard let data = line.data(using: .utf8), !data.isEmpty else {
+                continue
+            }
+
+            let chunk: ChatStreamResponse
+            do {
+                chunk = try JSONDecoder().decode(ChatStreamResponse.self, from: data)
+            } catch {
+                Self.logger.notice(
+                    "Ollama stream line could not be decoded. line=\(String(line.prefix(220)), privacy: .public)"
+                )
+                throw error
+            }
+
+            if let error = chunk.error {
+                throw OllamaClientError.serverError(error)
+            }
+            if let delta = chunk.contentDelta, !delta.isEmpty {
+                if firstChunkAt == nil {
+                    firstChunkAt = Date()
+                }
+                content += delta
+            }
+            if chunk.done == true {
+                break
+            }
+        }
+
+        Self.logger.info(
+            "Ollama streamed chat in \(Date().timeIntervalSince(startedAt), format: .fixed(precision: 2))s; firstChunk=\((firstChunkAt?.timeIntervalSince(startedAt) ?? -1), format: .fixed(precision: 2))s; chars=\(content.count)"
+        )
+
+        return content
+    }
+
+    private func nonStreamingChat(
+        model: String,
+        messages: [OllamaChatMessage],
+        format: JSONValue?
+    ) async throws -> String {
+        let request = try makeChatRequest(
+            model: model,
+            messages: messages,
+            stream: false,
+            format: format
+        )
+        let startedAt = Date()
+        let (data, response) = try await session.data(for: request)
+        try validate(response: response, data: data)
+
+        let reply = try JSONDecoder().decode(ChatResponse.self, from: data)
+        if let error = reply.error {
+            throw OllamaClientError.serverError(error)
+        }
+
+        let content = reply.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        Self.logger.info(
+            "Ollama non-streaming chat in \(Date().timeIntervalSince(startedAt), format: .fixed(precision: 2))s; chars=\(content.count)"
+        )
+
+        return content
+    }
+
+    private func makeChatRequest(
+        model: String,
+        messages: [OllamaChatMessage],
+        stream: Bool,
+        format: JSONValue?
+    ) throws -> URLRequest {
+        var request = URLRequest(url: endpoint.appending(path: "api/chat"))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 180
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(
+            ChatRequest(
+                model: model,
+                messages: messages,
+                stream: stream,
+                keepAlive: "10m",
+                format: format
+            )
+        )
+        return request
+    }
+
+    private func validate(response: URLResponse, data: Data) throws {
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw OllamaClientError.invalidResponse
+        }
+        guard (200..<300).contains(httpResponse.statusCode) else {
+            let serverMessage = (try? JSONDecoder().decode(ErrorResponse.self, from: data))?.error
+            throw OllamaClientError.httpError(statusCode: httpResponse.statusCode, message: serverMessage)
+        }
+    }
+
+    private func validate(response: URLResponse) throws {
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw OllamaClientError.invalidResponse
+        }
+        guard (200..<300).contains(httpResponse.statusCode) else {
+            throw OllamaClientError.httpError(statusCode: httpResponse.statusCode, message: nil)
+        }
+    }
+}
+
+enum OllamaClientError: LocalizedError {
+    case invalidResponse
+    case httpError(statusCode: Int, message: String?)
+    case noModels
+    case noSelectedModel
+    case serverError(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidResponse:
+            "Ollama returned an invalid response."
+        case let .httpError(statusCode, message):
+            message ?? "Ollama returned HTTP \(statusCode)."
+        case .noModels:
+            "Ollama is connected, but no models are installed."
+        case .noSelectedModel:
+            "Select an Ollama model before sending a message."
+        case let .serverError(message):
+            message
+        }
+    }
+}
+
+private struct TagsResponse: Decodable {
+    let models: [OllamaModel]
+}
+
+private struct ChatRequest: Encodable {
+    let model: String
+    let messages: [OllamaChatMessage]
+    let stream: Bool
+    let keepAlive: String
+    let format: JSONValue?
+
+    enum CodingKeys: String, CodingKey {
+        case model
+        case messages
+        case stream
+        case keepAlive = "keep_alive"
+        case format
+    }
+}
+
+private enum JSONValue: Encodable {
+    case string(String)
+    case number(Double)
+    case bool(Bool)
+    case array([JSONValue])
+    case object([String: JSONValue])
+
+    static let responseSchema: JSONValue = .object([
+        "type": .string("object"),
+        "additionalProperties": .bool(false),
+        "properties": .object([
+            "response": .object([
+                "type": .string("string")
+            ]),
+            "motion_state": .object([
+                "type": .string("string"),
+                "enum": .array([
+                    .string("idle"),
+                    .string("thinking"),
+                    .string("listening"),
+                    .string("surprised")
+                ])
+            ]),
+            "tts": .object([
+                "type": .string("object"),
+                "additionalProperties": .bool(false),
+                "properties": .object([
+                    "emotion": .object([
+                        "type": .string("string"),
+                        "enum": .array([
+                            .string("neutral"),
+                            .string("happy"),
+                            .string("sad"),
+                            .string("angry"),
+                            .string("surprised"),
+                            .string("thoughtful"),
+                            .string("embarrassed")
+                        ])
+                    ]),
+                    "intensity": .object([
+                        "type": .string("number"),
+                        "minimum": .number(0),
+                        "maximum": .number(1)
+                    ]),
+                    "speaking_rate": .object([
+                        "type": .string("number"),
+                        "minimum": .number(0.5),
+                        "maximum": .number(1.5)
+                    ]),
+                    "performance_note": .object([
+                        "type": .string("string")
+                    ])
+                ]),
+                "required": .array([
+                    .string("emotion"),
+                    .string("intensity"),
+                    .string("speaking_rate")
+                ])
+            ])
+        ]),
+        "required": .array([
+            .string("response"),
+            .string("motion_state"),
+            .string("tts")
+        ])
+    ])
+
+    func encode(to encoder: Encoder) throws {
+        var single = encoder.singleValueContainer()
+        switch self {
+        case let .string(value):
+            try single.encode(value)
+        case let .number(value):
+            try single.encode(value)
+        case let .bool(value):
+            try single.encode(value)
+        case let .array(values):
+            try single.encode(values)
+        case let .object(values):
+            try single.encode(values)
+        }
+    }
+}
+
+private struct ChatMessagePayload: Decodable {
+    let content: String?
+}
+
+private struct ChatStreamResponse: Decodable {
+    let message: ChatMessagePayload?
+    let response: String?
+    let done: Bool?
+    let error: String?
+
+    var contentDelta: String? {
+        message?.content ?? response
+    }
+}
+
+private struct ChatResponse: Decodable {
+    let message: ChatMessagePayload?
+    let response: String?
+    let error: String?
+
+    var content: String {
+        message?.content ?? response ?? ""
+    }
+}
+
+private struct ErrorResponse: Decodable {
+    let error: String
+}

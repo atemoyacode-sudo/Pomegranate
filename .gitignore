@@ -1,0 +1,34 @@
+.DS_Store
+
+# Xcode user state
+*.xcuserstate
+xcuserdata/
+*.xccheckout
+*.moved-aside
+DerivedData/
+build/
+
+# Swift Package Manager
+.build/
+.swiftpm/
+
+# Local Python and experiment artifacts
+.venv/
+venv/
+.pomegranate-tts/
+__pycache__/
+*.py[cod]
+
+# Local runtime output
+logs/
+*.log
+
+# Local secrets and machine-specific settings
+.env
+.env.*
+!.env.example
+*.local
+xcuserdata/
+*.xcuserstate
+xcuserdata/
+*.xcuserstate
