@@ -35,21 +35,31 @@ final class PetVoiceConversation {
     private(set) var responseText = ""
     private(set) var errorMessage: String?
     private(set) var generationStatus = ""
+    private(set) var activeBrain: PomeBrain = .onDevice
+    private(set) var pendingApproval: CodexApprovalRequest?
 
     let core = HesitateCore()
 
     private let speechInput = SpeechInputEngine()
     private let ollama = OllamaSession()
+    private let codex = CodexAppServerSession()
     private let speechOutput: PetSpeechOutput
+    private let officialCharacterID: String?
+    private var responseSpeech = OllamaSpeechMetadata.fallback
     private var interactionTask: Task<Void, Never>?
+    private let latency = VoiceLatencyTracker()
 
     init(officialCharacterID: String? = nil) {
+        self.officialCharacterID = officialCharacterID
         speechOutput = PetSpeechOutput(
             voiceProfile: PetVoiceProfile.resolvedProfile(for: officialCharacterID)
         )
     }
 
     var caption: String {
+        if let pendingApproval {
+            return "\(pendingApproval.title)"
+        }
         if phase == .failed, let errorMessage {
             return errorMessage
         }
@@ -101,11 +111,11 @@ final class PetVoiceConversation {
     }
 
     var responseEmotion: OllamaSpeechEmotion {
-        ollama.responseSpeech.emotion
+        responseSpeech.emotion
     }
 
     var responseEmotionIntensity: Double {
-        ollama.responseSpeech.intensity
+        responseSpeech.intensity
     }
 
     var isUsingNeuralVoice: Bool {
@@ -140,10 +150,15 @@ final class PetVoiceConversation {
             return
         }
 
-        interactionTask?.cancel()
+        let previousTask = interactionTask
+        previousTask?.cancel()
         speechInput.cancel()
         speechOutput.stop()
         interactionTask = Task {
+            if let previousTask {
+                await previousTask.value
+            }
+            guard !Task.isCancelled else { return }
             await submitPrompt(typedText, emptyInputMessage: "Type something first.")
         }
     }
@@ -156,12 +171,14 @@ final class PetVoiceConversation {
         phase = .idle
         errorMessage = nil
         generationStatus = ""
+        pendingApproval = nil
         core.request(.idle)
     }
 
     func cancel() {
         interactionTask?.cancel()
         interactionTask = nil
+        codex.disconnect()
         speechInput.cancel()
         speechOutput.stop()
         core.request(.idle)
@@ -170,6 +187,18 @@ final class PetVoiceConversation {
         responseText = ""
         errorMessage = nil
         generationStatus = ""
+        pendingApproval = nil
+    }
+
+    func resolvePendingApproval(approved: Bool) {
+        guard let pendingApproval else { return }
+        Task {
+            do {
+                try await codex.resolveApproval(pendingApproval, approved: approved)
+            } catch {
+                fail(error.localizedDescription)
+            }
+        }
     }
 
     private func beginListening() {
@@ -182,7 +211,9 @@ final class PetVoiceConversation {
         responseText = ""
         errorMessage = nil
         generationStatus = ""
+        pendingApproval = nil
         core.request(.listening)
+        speechOutput.warmUpNeuralVoice()
 
         interactionTask = Task {
             let speechStart = Date()
@@ -257,15 +288,243 @@ final class PetVoiceConversation {
             return
         }
 
+        latency.startTurn()
         transcript = prompt
         responseText = ""
         errorMessage = nil
         phase = .thinking
         generationStatus = "Preparing your message..."
+        pendingApproval = nil
         core.request(.thinking)
         let submitStartedAt = Date()
         Self.logger.info("Submitting prompt to Pome; chars=\(prompt.count)")
 
+        let preferences = PomeAgentPreferenceStore.current
+        activeBrain = preferences.resolvedBrain(for: prompt)
+        let personality = PetPersonalityStore.instruction(for: officialCharacterID)
+
+        switch activeBrain {
+        case .onDevice:
+            await submitPromptToOllama(prompt, personality: personality, submitStartedAt: submitStartedAt)
+        case .codex:
+            await submitPromptToCodex(prompt, preferences: preferences, personality: personality, submitStartedAt: submitStartedAt)
+        case .claudeCode, .antigravity:
+            fail(PomeAgentError.providerNotAvailable(activeBrain.label).localizedDescription)
+        }
+    }
+
+    private func submitPromptToCodex(
+        _ prompt: String,
+        preferences: PomeAgentPreferences,
+        personality: String,
+        submitStartedAt: Date
+    ) async {
+        let reply: String
+        do {
+            reply = try await codex.send(
+                prompt: prompt,
+                serverURL: preferences.codexServerURL,
+                workspacePath: preferences.workspacePath,
+                personalityInstruction: personality,
+                onDelta: { [weak self] text in
+                    self?.responseText = text
+                },
+                onStatus: { [weak self] status in
+                    self?.generationStatus = status
+                },
+                onApproval: { [weak self] approval in
+                    self?.pendingApproval = approval
+                }
+            )
+            responseSpeech = .fallback
+            core.request(.idle)
+        } catch is CancellationError {
+            return
+        } catch {
+            fail(error.localizedDescription)
+            return
+        }
+
+        guard !Task.isCancelled else { return }
+        let trimmedReply = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedReply.isEmpty else {
+            fail("\(activeBrain.label) returned an empty reply.")
+            return
+        }
+
+        latency.record(.llmComplete)
+        speakFullReply(trimmedReply, submitStartedAt: submitStartedAt)
+    }
+
+    /// On-device path: tries the pipelined streaming route first (speaks the first sentence as
+    /// soon as it is available), and falls back to the original "wait for full reply, then
+    /// speak" behavior if streaming fails for any reason (Ollama down, decode error, cancelled
+    /// before the first sentence, etc.). This preserves the existing fallback chain inside
+    /// `OllamaClient.chat(...)` (schema -> plain -> streaming) for the non-pipelined path; the
+    /// pipelined path is an independent, additive route that never partially commits UI state
+    /// before falling back.
+    private func submitPromptToOllama(_ prompt: String, personality: String, submitStartedAt: Date) async {
+        do {
+            try await connectOllamaIfNeeded()
+        } catch is CancellationError {
+            return
+        } catch {
+            fail(error.localizedDescription)
+            return
+        }
+
+        if await submitPromptToOllamaStreaming(prompt, personality: personality, submitStartedAt: submitStartedAt) {
+            return
+        }
+
+        guard !Task.isCancelled else { return }
+        await submitPromptToOllamaNonStreaming(prompt, personality: personality, submitStartedAt: submitStartedAt)
+    }
+
+    /// Returns true if the pipelined streaming path took ownership of the turn (whether it
+    /// succeeded or failed *after* committing to speaking), i.e. the caller should not also run
+    /// the non-streaming fallback. Returns false if streaming failed before anything was spoken,
+    /// so the caller can safely retry with the original non-streaming path.
+    private func submitPromptToOllamaStreaming(
+        _ prompt: String,
+        personality: String,
+        submitStartedAt: Date
+    ) async -> Bool {
+        generationStatus = "Generating on device..."
+        let startedAt = Date()
+        var hasSpokenAnySentence = false
+        var recordedFirstToken = false
+
+        speechOutput.onPlaybackStarted = { [weak self] in
+            self?.latency.record(.playbackStarted)
+        }
+        speechOutput.onFirstAudioReceived = { [weak self] in
+            self?.latency.record(.ttsResponseReceived)
+        }
+
+        do {
+            try await ollama.sendStreaming(
+                prompt,
+                to: core,
+                personalityInstruction: personality
+            ) { [weak self] sentence in
+                guard let self else { return }
+                if !recordedFirstToken {
+                    recordedFirstToken = true
+                    latency.record(.llmFirstToken)
+                }
+                if !hasSpokenAnySentence {
+                    hasSpokenAnySentence = true
+                    responseText = sentence
+                    generationStatus = ""
+                    pendingApproval = nil
+                    phase = .speaking
+                    // No structured motion metadata arrives on this plain-text path, so return
+                    // the character to idle while speaking, matching the Codex path's handling.
+                    core.request(.idle)
+                    latency.record(.ttsRequestStarted)
+                    speechOutput.beginStreaming(speech: .fallback) { [weak self] in
+                        self?.finishSpeaking(submitStartedAt: submitStartedAt)
+                    }
+                } else {
+                    responseText += " " + sentence
+                }
+                speechOutput.appendStreamedSentence(sentence)
+            }
+        } catch is CancellationError {
+            if hasSpokenAnySentence {
+                speechOutput.stop()
+                return true
+            }
+            // Distinguish a real turn cancellation (user stopped/replaced the turn: own the turn
+            // and do nothing) from a guard rejection inside `sendStreaming` (e.g. a lingering
+            // `isLoading` race) that surfaces as `CancellationError` without the task actually
+            // being cancelled — the latter must fall through to the non-streaming path so the
+            // turn doesn't stall in `.thinking`.
+            return Task.isCancelled
+        } catch {
+            Self.logger.notice(
+                "Ollama streaming pipeline failed; falling back to non-streaming path. hasSpoken=\(hasSpokenAnySentence) error=\(error.localizedDescription, privacy: .public)"
+            )
+            if hasSpokenAnySentence {
+                // We already started speaking part of a reply; committing to a full restart via
+                // the non-streaming path would be a confusing user-facing regression, so treat
+                // this as a normal end-of-speech instead of retrying.
+                speechOutput.finishStreaming()
+                return true
+            }
+            return false
+        }
+
+        Self.logger.info(
+            "Ollama streaming chat finished in \(Date().timeIntervalSince(startedAt), format: .fixed(precision: 2))s; spoke=\(hasSpokenAnySentence)"
+        )
+
+        guard hasSpokenAnySentence else {
+            // The model produced no usable sentence at all (e.g. empty reply); let the caller
+            // fall back to the non-streaming path, which has its own empty-reply handling.
+            return false
+        }
+
+        latency.record(.llmComplete)
+        responseSpeech = ollama.responseSpeech
+        speechOutput.finishStreaming()
+        return true
+    }
+
+    private func submitPromptToOllamaNonStreaming(
+        _ prompt: String,
+        personality: String,
+        submitStartedAt: Date
+    ) async {
+        let reply: String
+        do {
+            reply = try await sendToOllama(prompt, personality: personality)
+        } catch is CancellationError {
+            return
+        } catch {
+            fail(error.localizedDescription)
+            return
+        }
+
+        guard !Task.isCancelled else { return }
+        let trimmedReply = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedReply.isEmpty else {
+            fail("\(activeBrain.label) returned an empty reply.")
+            return
+        }
+
+        latency.record(.llmComplete)
+        speakFullReply(trimmedReply, submitStartedAt: submitStartedAt)
+    }
+
+    private func speakFullReply(_ trimmedReply: String, submitStartedAt: Date) {
+        responseText = trimmedReply
+        generationStatus = ""
+        pendingApproval = nil
+        phase = .speaking
+        speechOutput.onPlaybackStarted = { [weak self] in
+            self?.latency.record(.playbackStarted)
+        }
+        speechOutput.onFirstAudioReceived = { [weak self] in
+            self?.latency.record(.ttsResponseReceived)
+        }
+        latency.record(.ttsRequestStarted)
+        speechOutput.speak(trimmedReply, speech: responseSpeech) { [weak self] in
+            self?.finishSpeaking(submitStartedAt: submitStartedAt)
+        }
+    }
+
+    private func finishSpeaking(submitStartedAt: Date) {
+        let report = latency.finishAndLog()
+        Self.logger.info(
+            "Pome response completed in \(Date().timeIntervalSince(submitStartedAt), format: .fixed(precision: 2))s; ttfa=\((report.timeToFirstAudio ?? -1), format: .fixed(precision: 2))s"
+        )
+        phase = .idle
+        core.request(.idle)
+    }
+
+    private func connectOllamaIfNeeded() async throws {
         if ollama.connectionState != .connected || ollama.selectedModel == nil {
             generationStatus = "Connecting to Ollama..."
             let connectStartedAt = Date()
@@ -274,50 +533,35 @@ final class PetVoiceConversation {
                 "Ollama connect finished in \(Date().timeIntervalSince(connectStartedAt), format: .fixed(precision: 2))s"
             )
         }
-        guard !Task.isCancelled else {
-            return
-        }
+        try Task.checkCancellation()
 
         guard ollama.selectedModel != nil else {
-            fail(ollama.errorMessage ?? "Start Ollama and install a model first.")
-            return
+            throw PomeAgentError.providerFailure(
+                ollama.errorMessage ?? "Start Ollama and install a model first."
+            )
         }
+    }
 
-        generationStatus = "Generating a reply..."
-        let ollamaStartedAt = Date()
-        await ollama.send(prompt, to: core)
-        guard !Task.isCancelled else {
-            return
-        }
+    private func sendToOllama(_ prompt: String, personality: String) async throws -> String {
+        try await connectOllamaIfNeeded()
+
+        generationStatus = "Generating on device..."
+        let startedAt = Date()
+        await ollama.send(
+            prompt,
+            to: core,
+            personalityInstruction: personality
+        )
+        try Task.checkCancellation()
         Self.logger.info(
-            "Ollama chat finished in \(Date().timeIntervalSince(ollamaStartedAt), format: .fixed(precision: 2))s"
+            "Ollama chat finished in \(Date().timeIntervalSince(startedAt), format: .fixed(precision: 2))s"
         )
 
         if let ollamaError = ollama.errorMessage {
-            fail(ollamaError)
-            return
+            throw PomeAgentError.providerFailure(ollamaError)
         }
-
-        let reply = ollama.responseText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !reply.isEmpty else {
-            fail("Ollama returned an empty reply.")
-            return
-        }
-
-        responseText = reply
-        generationStatus = ""
-        phase = .speaking
-        let speechStartedAt = Date()
-        speechOutput.speak(reply, speech: ollama.responseSpeech) { [weak self] in
-            guard let self else {
-                return
-            }
-            Self.logger.info(
-                "Pome response completed in \(Date().timeIntervalSince(submitStartedAt), format: .fixed(precision: 2))s; speechDuration=\(Date().timeIntervalSince(speechStartedAt), format: .fixed(precision: 2))s"
-            )
-            self.phase = .idle
-            self.core.request(.idle)
-        }
+        responseSpeech = ollama.responseSpeech
+        return ollama.responseText
     }
 
     private func fail(_ message: String) {
@@ -325,6 +569,7 @@ final class PetVoiceConversation {
         speechOutput.stop()
         errorMessage = message
         generationStatus = ""
+        pendingApproval = nil
         phase = .failed
         core.request(.idle)
     }
@@ -332,5 +577,19 @@ final class PetVoiceConversation {
     private var preferredRecognitionLocale: Locale {
         let preferredLanguage = Locale.preferredLanguages.first ?? Locale.current.identifier
         return Locale(identifier: preferredLanguage)
+    }
+}
+
+private enum PomeAgentError: LocalizedError {
+    case providerNotAvailable(String)
+    case providerFailure(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .providerNotAvailable(let provider):
+            "\(provider) support is prepared but not connected yet. Choose On-device or Codex."
+        case .providerFailure(let message):
+            message
+        }
     }
 }

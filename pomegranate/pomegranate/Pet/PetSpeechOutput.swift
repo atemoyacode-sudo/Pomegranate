@@ -4,10 +4,24 @@ import Observation
 import os
 
 enum PetSpeechSegmenter {
+    /// The segment tuning used for spoken replies. Shared by the full-reply path
+    /// (`PetSpeechOutput.speak`) and the streamed-sentence path
+    /// (`PetSpeechOutput.appendStreamedSentence`) so both produce identical granularity for the
+    /// TTS requests and the response reader.
+    static func spokenReplySegments(from text: String, isFirstSpokenText: Bool) -> [String] {
+        segments(
+            from: text,
+            targetLength: 14,
+            maximumLength: 18,
+            shrinkFirstSegment: isFirstSpokenText
+        )
+    }
+
     static func segments(
         from text: String,
         targetLength: Int? = nil,
-        maximumLength: Int = 80
+        maximumLength: Int = 80,
+        shrinkFirstSegment: Bool = false
     ) -> [String] {
         let maximumLength = max(12, maximumLength)
         let targetLength = targetLength.map { min(max(8, $0), maximumLength) }
@@ -42,9 +56,51 @@ enum PetSpeechSegmenter {
         }
         append(current, to: &sentences)
 
-        return sentences.flatMap {
+        let result = sentences.flatMap {
             splitLongSegment($0, targetLength: targetLength, maximumLength: maximumLength)
         }
+
+        guard shrinkFirstSegment, let firstSegment = result.first else {
+            return result
+        }
+
+        let shrunkFirst = shrinkLeadingSegment(firstSegment)
+        guard shrunkFirst.count > 1 else {
+            return result
+        }
+        return shrunkFirst + result.dropFirst()
+    }
+
+    /// Splits the first segment at its earliest natural pause (comma, reading-point, or similar)
+    /// so the very first thing spoken is as short as possible, reducing time-to-first-audio. Only
+    /// applied to the first segment; every later segment keeps its normal length. Falls back to
+    /// returning the segment unchanged if it has no early break point worth using.
+    private static func shrinkLeadingSegment(_ segment: String) -> [String] {
+        let earlyBreaks: Set<Character> = [",", "，", "、", ";", "；", ":", "："]
+        let characters = Array(segment)
+        // Don't bother shrinking segments that are already short.
+        guard characters.count > 10 else {
+            return [segment]
+        }
+
+        // Search up to roughly the first half of the segment (or 24 characters, whichever is
+        // smaller) for the earliest natural pause; going further defeats the purpose of shrinking.
+        let searchLimit = min(characters.count - 2, max(6, min(24, characters.count / 2)))
+        guard searchLimit >= 2 else {
+            return [segment]
+        }
+
+        for index in 0...searchLimit where earlyBreaks.contains(characters[index]) {
+            let breakIndex = index + 1
+            let head = String(characters[..<breakIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let tail = String(characters[breakIndex...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !head.isEmpty, !tail.isEmpty else {
+                continue
+            }
+            return [head, tail]
+        }
+
+        return [segment]
     }
 
     private static func isSentenceEnding(
@@ -190,6 +246,27 @@ final class PetSpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
     private var speechMetadata = OllamaSpeechMetadata.fallback
     private var shouldUseNeuralVoice = true
 
+    /// True while a `beginStreaming(...)` turn is still receiving sentences (LLM generation not
+    /// finished yet). While true, running out of buffered segments waits for more instead of
+    /// treating the reply as complete.
+    private var isStreamingReply = false
+    private var isStreamFinished = true
+    private var streamWaitTask: Task<Void, Never>?
+
+    /// Fired exactly once per `speak(...)`/`beginStreaming(...)` turn, right before the first
+    /// segment's audio actually starts playing (neural WAV playback or system-voice utterance
+    /// start). Used by `PetVoiceConversation` to record the `playbackStarted` TTFA mark without
+    /// this file needing to know anything about `VoiceLatencyTracker`.
+    var onPlaybackStarted: (() -> Void)?
+    private var hasReportedPlaybackStarted = false
+
+    /// Fired exactly once per turn, right after the first segment's neural TTS audio bytes are
+    /// received from the local server (before playback actually starts). For system-voice
+    /// fallback there is no separate network round trip, so this fires immediately before
+    /// playback starts. Used for the `ttsResponseReceived` TTFA mark.
+    var onFirstAudioReceived: (() -> Void)?
+    private var hasReportedFirstAudioReceived = false
+
     init(
         voiceProfile: PetVoiceProfile = .defaultProfile,
         neuralClient: NeuralSpeechClient = NeuralSpeechClient()
@@ -200,6 +277,15 @@ final class PetSpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         synthesizer.delegate = self
     }
 
+    /// Fire-and-forget preload of the neural voice model, meant to be called as soon as a voice
+    /// conversation starts listening so the model is already warm by the time a reply is ready.
+    /// Never throws and never touches `AVSpeechSynthesizer` state; if the local TTS server isn't
+    /// running, this simply has no effect and the normal fallback path in `speakCurrentSegment()`
+    /// still applies once a reply actually needs to be spoken.
+    func warmUpNeuralVoice() {
+        neuralClient.warmUp()
+    }
+
     func speak(
         _ text: String,
         speech: OllamaSpeechMetadata = .fallback,
@@ -207,7 +293,7 @@ final class PetSpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
     ) {
         stop()
 
-        segments = PetSpeechSegmenter.segments(from: text, targetLength: 14, maximumLength: 18)
+        segments = PetSpeechSegmenter.spokenReplySegments(from: text, isFirstSpokenText: true)
         Self.logger.info("Speak requested; chars=\(text.count) segments=\(self.segments.count)")
         guard !segments.isEmpty else {
             completion()
@@ -219,10 +305,94 @@ final class PetSpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         currentSegmentIndex = 0
         isSpeaking = true
         shouldUseNeuralVoice = true
+        isStreamingReply = false
+        isStreamFinished = true
+        hasReportedPlaybackStarted = false
+        hasReportedFirstAudioReceived = false
         speakCurrentSegment()
     }
 
+    /// Starts a pipelined turn: playback begins as soon as `appendStreamedSentence(...)` supplies
+    /// the first sentence, instead of waiting for the whole reply. Callers must eventually call
+    /// `finishStreaming()` (success) so buffering knows no more sentences are coming; on failure,
+    /// callers should call `stop()` instead. If the LLM stream fails before any sentence arrives,
+    /// nothing has started speaking yet, so the existing `speak(...)` fallback can run normally.
+    func beginStreaming(
+        speech: OllamaSpeechMetadata = .fallback,
+        completion: @escaping () -> Void
+    ) {
+        stop()
+        self.completion = completion
+        speechMetadata = speech
+        currentSegmentIndex = 0
+        segments = []
+        isStreamingReply = true
+        isStreamFinished = false
+        shouldUseNeuralVoice = true
+        hasReportedPlaybackStarted = false
+        hasReportedFirstAudioReceived = false
+    }
+
+    /// Appends a sentence produced mid-stream. The sentence is re-split with the same tuning as
+    /// `speak(...)` (short natural phrases; the very first spoken text additionally shrunk to its
+    /// earliest pause) so TTS request sizes and reader granularity match the full-reply path. If
+    /// nothing is currently speaking, playback starts immediately; otherwise the new segments are
+    /// queued and picked up once earlier ones finish. No-op if `beginStreaming(...)` was not
+    /// called or the stream was already stopped/finished.
+    func appendStreamedSentence(_ sentence: String) {
+        guard isStreamingReply else {
+            return
+        }
+
+        let wasEmpty = segments.isEmpty
+        let newSegments = PetSpeechSegmenter.spokenReplySegments(
+            from: sentence,
+            isFirstSpokenText: wasEmpty
+        )
+        guard !newSegments.isEmpty else {
+            return
+        }
+
+        let wasWaitingForThisSegment = streamWaitTask != nil && segments.count == currentSegmentIndex
+        segments.append(contentsOf: newSegments)
+        Self.logger.info(
+            "Streamed sentence appended; chars=\(sentence.count) newSegments=\(newSegments.count) totalSegments=\(self.segments.count)"
+        )
+
+        if wasEmpty || wasWaitingForThisSegment {
+            streamWaitTask?.cancel()
+            streamWaitTask = nil
+            isSpeaking = true
+            speakCurrentSegment()
+        }
+    }
+
+    /// Marks the streamed reply as complete. If segments are still queued or playing, playback
+    /// continues normally and finishes once the last one is done; if nothing was ever appended
+    /// (e.g. the model produced no usable sentence), the completion handler fires immediately.
+    func finishStreaming() {
+        guard isStreamingReply else {
+            return
+        }
+        isStreamFinished = true
+        isStreamingReply = false
+
+        if segments.isEmpty {
+            streamWaitTask?.cancel()
+            streamWaitTask = nil
+            finishAllSegments()
+        } else if !isSpeaking, !segments.indices.contains(currentSegmentIndex) {
+            streamWaitTask?.cancel()
+            streamWaitTask = nil
+            finishAllSegments()
+        }
+    }
+
     func stop() {
+        streamWaitTask?.cancel()
+        streamWaitTask = nil
+        isStreamingReply = false
+        isStreamFinished = true
         synthesisTask?.cancel()
         synthesisTask = nil
         prefetchedAudio?.task.cancel()
@@ -241,6 +411,15 @@ final class PetSpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         }
     }
 
+    static func isCancellationError(_ error: Error) -> Bool {
+        if error is CancellationError {
+            return true
+        }
+        let cocoaError = error as NSError
+        return cocoaError.domain == NSURLErrorDomain
+            && cocoaError.code == NSURLErrorCancelled
+    }
+
     nonisolated func speechSynthesizer(
         _ synthesizer: AVSpeechSynthesizer,
         didStart utterance: AVSpeechUtterance
@@ -251,6 +430,7 @@ final class PetSpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
                 return
             }
             isSpeaking = true
+            reportPlaybackStartedIfNeeded()
         }
     }
 
@@ -312,6 +492,7 @@ final class PetSpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
                 Self.logger.info(
                     "Neural voice segment ready in \(Date().timeIntervalSince(startedAt), format: .fixed(precision: 2))s; segment=\(self.currentSegmentIndex + 1)/\(self.segments.count) chars=\(segment.count)"
                 )
+                reportFirstAudioReceivedIfNeeded()
                 let player = try AVAudioPlayer(data: audioData)
                 player.delegate = self
                 audioPlayer = player
@@ -320,10 +501,14 @@ final class PetSpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
                 guard player.play() else {
                     throw NeuralSpeechError.invalidResponse
                 }
+                reportPlaybackStartedIfNeeded()
                 prefetchNextSegment()
             } catch is CancellationError {
                 return
             } catch {
+                guard !Task.isCancelled, !Self.isCancellationError(error) else {
+                    return
+                }
                 Self.logger.notice(
                     "Neural voice unavailable; falling back to system voice. segment=\(self.currentSegmentIndex + 1)/\(self.segments.count) error=\(error.localizedDescription, privacy: .public)"
                 )
@@ -337,6 +522,7 @@ final class PetSpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     private func speakWithSystemVoice(_ segment: String) {
+        reportFirstAudioReceivedIfNeeded()
         let utterance = AVSpeechUtterance(string: segment)
         utterance.voice = AVSpeechSynthesisVoice(language: voiceLanguage(for: segment))
         utterance.rate = systemRate
@@ -362,13 +548,59 @@ final class PetSpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
 
     private func advanceToNextSegment() {
         let nextIndex = currentSegmentIndex + 1
-        guard segments.indices.contains(nextIndex) else {
+        if segments.indices.contains(nextIndex) {
+            currentSegmentIndex = nextIndex
+            speakCurrentSegment()
+            return
+        }
+
+        guard isStreamingReply, !isStreamFinished else {
             finishAllSegments()
             return
         }
 
+        // The stream is still generating and hasn't produced the next sentence yet: wait briefly
+        // rather than declaring the reply finished. `appendStreamedSentence` cancels this task
+        // and resumes playback once a new sentence arrives; `finishStreaming` lets it expire.
         currentSegmentIndex = nextIndex
-        speakCurrentSegment()
+        isSpeaking = false
+        streamWaitTask?.cancel()
+        streamWaitTask = Task { [weak self] in
+            guard let self else {
+                return
+            }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(80))
+                if Task.isCancelled {
+                    return
+                }
+                if segments.indices.contains(nextIndex) {
+                    isSpeaking = true
+                    speakCurrentSegment()
+                    return
+                }
+                if isStreamFinished {
+                    finishAllSegments()
+                    return
+                }
+            }
+        }
+    }
+
+    private func reportPlaybackStartedIfNeeded() {
+        guard !hasReportedPlaybackStarted else {
+            return
+        }
+        hasReportedPlaybackStarted = true
+        onPlaybackStarted?()
+    }
+
+    private func reportFirstAudioReceivedIfNeeded() {
+        guard !hasReportedFirstAudioReceived else {
+            return
+        }
+        hasReportedFirstAudioReceived = true
+        onFirstAudioReceived?()
     }
 
     private func finishAllSegments() {
@@ -379,6 +611,8 @@ final class PetSpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         activeUtterance = nil
         isSpeaking = false
         isUsingNeuralVoice = false
+        isStreamingReply = false
+        isStreamFinished = true
         let completion = completion
         self.completion = nil
         completion?()
@@ -395,6 +629,8 @@ final class PetSpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         completion = nil
         isSpeaking = false
         isUsingNeuralVoice = false
+        isStreamingReply = false
+        isStreamFinished = true
         segments = []
         currentSegmentIndex = 0
     }

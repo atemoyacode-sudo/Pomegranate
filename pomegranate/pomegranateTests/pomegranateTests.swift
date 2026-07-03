@@ -19,6 +19,219 @@ struct pomegranateTests {
         #expect(settled.state == .surprised)
     }
 
+    @Test func manualAndAutomaticBrainRoutingStayExplicit() {
+        let manual = PomeAgentPreferences(
+            routingPolicy: .manual,
+            selectedBrain: .codex,
+            automaticExternalBrain: .codex,
+            codexServerURL: "ws://127.0.0.1:4500",
+            workspacePath: "/tmp/project"
+        )
+        #expect(manual.resolvedBrain(for: "こんにちは") == .codex)
+
+        var automatic = manual
+        automatic.routingPolicy = .automatic
+        #expect(automatic.resolvedBrain(for: "今日はどうだった？") == .onDevice)
+        #expect(automatic.resolvedBrain(for: "What is the latest news?") == .onDevice)
+        #expect(automatic.resolvedBrain(for: "Tell me the contest result") == .onDevice)
+        #expect(automatic.resolvedBrain(for: "このファイルのバグを修正して") == .codex)
+        #expect(automatic.resolvedBrain(for: "Run the tests and fix the build") == .codex)
+    }
+
+    @Test func unimplementedManualProviderFallsBackOnDevice() {
+        let preferences = PomeAgentPreferences(
+            routingPolicy: .manual,
+            selectedBrain: .claudeCode,
+            automaticExternalBrain: .antigravity,
+            codexServerURL: "ws://127.0.0.1:4500",
+            workspacePath: ""
+        )
+
+        #expect(preferences.resolvedBrain(for: "anything") == .onDevice)
+    }
+
+    @Test func officialPersonalityCannotBeOverriddenByImportedCharacterSettings() {
+        let original = PetPersonalityStore.customPersonality
+        defer { PetPersonalityStore.customPersonality = original }
+
+        PetPersonalityStore.customPersonality = "Speak like a pirate."
+
+        #expect(PetPersonalityStore.instruction(for: nil).contains("pirate"))
+        #expect(!PetPersonalityStore.instruction(for: "pome-default").contains("pirate"))
+        #expect(PetPersonalityStore.instruction(for: "pome-mint").contains("Aoi"))
+    }
+
+    @Test func importedPersonalityIsTrimmedAndBounded() {
+        let original = PetPersonalityStore.customPersonality
+        defer { PetPersonalityStore.customPersonality = original }
+
+        PetPersonalityStore.customPersonality = "   \(String(repeating: "a", count: 900))   "
+
+        #expect(PetPersonalityStore.customPersonality.count == 800)
+        #expect(!PetPersonalityStore.customPersonality.hasPrefix(" "))
+    }
+
+    @Test func codexJSONValueRoundTripsMixedPayloads() throws {
+        let value = CodexJSONValue.object([
+            "method": .string("turn/start"),
+            "id": .number(3),
+            "params": .object([
+                "enabled": .bool(true),
+                "input": .array([.string("hello"), .null])
+            ])
+        ])
+
+        let data = try JSONEncoder().encode(value)
+        let decoded = try JSONDecoder().decode(CodexJSONValue.self, from: data)
+
+        #expect(decoded == value)
+    }
+
+    @Test func codexAppServerOnlyAllowsLoopbackConnections() {
+        #expect(CodexAppServerSession.isAllowedServerURL("ws://127.0.0.1:4500"))
+        #expect(CodexAppServerSession.isAllowedServerURL("wss://localhost:4500"))
+        #expect(CodexAppServerSession.isAllowedServerURL("ws://[::1]:4500"))
+        #expect(!CodexAppServerSession.isAllowedServerURL("https://127.0.0.1:4500"))
+        #expect(!CodexAppServerSession.isAllowedServerURL("ws://example.com:4500"))
+    }
+
+    @Test func codexPermissionApprovalDetailShowsExactScope() {
+        let permissions = CodexJSONValue.object([
+            "network": .object(["enabled": .bool(true)]),
+            "fileSystem": .object([
+                "write": .array([.string("/tmp/project")])
+            ])
+        ])
+
+        let detail = CodexAppServerSession.permissionApprovalDetail(
+            permissions: permissions,
+            cwd: "/tmp/project",
+            reason: "Run the requested build"
+        )
+
+        #expect(detail.contains("Run the requested build"))
+        #expect(detail.contains("/tmp/project"))
+        #expect(detail.contains("\"network\""))
+        #expect(detail.contains("\"enabled\" : true"))
+    }
+
+    @Test func codexCancellationAnswersOutstandingApprovalBeforeInterrupting() {
+        let command = CodexApprovalRequest(
+            requestID: .number(7),
+            kind: .command,
+            title: "Allow this command?",
+            detail: "xcodebuild",
+            requestedPermissions: nil
+        )
+        let permissions = CodexApprovalRequest(
+            requestID: .number(8),
+            kind: .permissions,
+            title: "Grant additional access?",
+            detail: "Network access",
+            requestedPermissions: .object(["network": .bool(true)])
+        )
+
+        #expect(
+            CodexAppServerSession.approvalResult(
+                for: command,
+                approved: false,
+                cancelsTurn: true
+            )["decision"] == .string("cancel")
+        )
+        #expect(
+            CodexAppServerSession.approvalResult(
+                for: permissions,
+                approved: false,
+                cancelsTurn: true
+            )["permissions"] == .object([:])
+        )
+    }
+
+    @Test func ollamaSessionIncludesPersonalityInstructionInSystemMessage() async throws {
+        let host = "pomegranate-personality.test"
+        OllamaClientURLProtocol.reset(host: host)
+        OllamaClientURLProtocol.setResponses([
+            .success(#"{"models":[{"name":"local-model"}]}"#),
+            .success(
+                #"{"message":{"content":"{\"response\":\"Ahoy.\",\"motion_state\":\"idle\"}"},"done":true}"#
+            )
+        ], for: host)
+        let client = OllamaClient(
+            endpoint: URL(string: "http://\(host)")!,
+            session: Self.stubbedURLSession()
+        )
+        let session = OllamaSession(client: client)
+
+        await session.connect()
+        await session.send(
+            "Hello",
+            to: HesitateCore(),
+            personalityInstruction: "Speak like a pirate."
+        )
+
+        let requests = OllamaClientURLProtocol.requests(for: host)
+        #expect(requests.count == 2)
+        let body = try Self.jsonBody(from: requests[1])
+        let messages = try #require(body["messages"] as? [[String: Any]])
+        let systemMessage = try #require(messages.first?["content"] as? String)
+        #expect(systemMessage.contains("Character direction: Speak like a pirate."))
+    }
+
+    @Test func ollamaSessionRejectsEmptyStreamWithoutCommittingItToHistory() async throws {
+        let host = "pomegranate-empty-stream.test"
+        OllamaClientURLProtocol.reset(host: host)
+        OllamaClientURLProtocol.setResponses([
+            .success(#"{"models":[{"name":"local-model"}]}"#),
+            .success(#"{"message":{"content":""},"done":true}"#),
+            .success(
+                #"{"message":{"content":"{\"response\":\"Recovered.\",\"motion_state\":\"idle\"}"},"done":true}"#
+            )
+        ], for: host)
+        let client = OllamaClient(
+            endpoint: URL(string: "http://\(host)")!,
+            session: Self.stubbedURLSession()
+        )
+        let session = OllamaSession(client: client)
+
+        await session.connect()
+        do {
+            try await session.sendStreaming("First attempt", to: HesitateCore()) { _ in }
+            Issue.record("An empty stream should fail before it is committed to history.")
+        } catch let error as OllamaClientError {
+            guard case .emptyResponse = error else {
+                Issue.record("Unexpected Ollama error: \(error.localizedDescription)")
+                return
+            }
+        }
+
+        await session.send("Retry", to: HesitateCore())
+
+        let requests = OllamaClientURLProtocol.requests(for: host)
+        #expect(requests.count == 3)
+        let body = try Self.jsonBody(from: requests[2])
+        let messages = try #require(body["messages"] as? [[String: Any]])
+        let userMessages = messages.filter { $0["role"] as? String == "user" }
+        #expect(userMessages.count == 1)
+        #expect(userMessages.first?["content"] as? String == "Retry")
+    }
+
+    @Test func ollamaModelResolutionKeepsAvailablePreferenceAndFallsBackSafely() {
+        let models = [OllamaModel(name: "first"), OllamaModel(name: "preferred")]
+
+        #expect(
+            OllamaSession.resolvedModelName(
+                availableModels: models,
+                preferredModel: "preferred"
+            ) == "preferred"
+        )
+        #expect(
+            OllamaSession.resolvedModelName(
+                availableModels: models,
+                preferredModel: "missing"
+            ) == "first"
+        )
+    }
+
     @Test func ollamaResponseParserReadsStructuredMotionState() {
         let reply = OllamaResponseParser.parse(
             #"{"response":"Oh, hello.","motion_state":"surprised","tts":{"emotion":"surprised","intensity":0.85,"speaking_rate":1.15,"performance_note":"A quick, warm intake."}}"#
@@ -760,6 +973,287 @@ struct pomegranateTests {
         parameters.eyeOpen = 0
 
         #expect(OfficialSpriteTimeline.blinkAmount(at: 0, parameters: parameters) == 1)
+    }
+
+    // MARK: - Voice latency tracking
+
+    @Test func voiceLatencyReportOrdersMarksByFixedKindRegardlessOfInsertionOrder() {
+        let report = VoiceLatencyReport(marks: [
+            VoiceLatencyMark(kind: .ttsRequestStarted, elapsed: 0.20),
+            VoiceLatencyMark(kind: .inputFinalized, elapsed: 0.0),
+            VoiceLatencyMark(kind: .playbackStarted, elapsed: 0.62),
+            VoiceLatencyMark(kind: .llmFirstToken, elapsed: 0.18)
+        ])
+
+        #expect(report.orderedMarks.map(\.kind) == [
+            .inputFinalized,
+            .llmFirstToken,
+            .ttsRequestStarted,
+            .playbackStarted
+        ])
+        #expect(report.timeToFirstAudio == 0.62)
+    }
+
+    @Test func voiceLatencyReportComputesSegmentDurationsBetweenConsecutiveMarks() {
+        let report = VoiceLatencyReport(marks: [
+            VoiceLatencyMark(kind: .inputFinalized, elapsed: 0.0),
+            VoiceLatencyMark(kind: .llmFirstToken, elapsed: 0.18),
+            VoiceLatencyMark(kind: .ttsRequestStarted, elapsed: 0.20),
+            VoiceLatencyMark(kind: .ttsResponseReceived, elapsed: 0.55),
+            VoiceLatencyMark(kind: .playbackStarted, elapsed: 0.62)
+        ])
+
+        let durations = report.segmentDurations()
+        #expect(durations.count == 4)
+        #expect(durations[0].from == .inputFinalized)
+        #expect(durations[0].to == .llmFirstToken)
+        #expect(abs(durations[0].duration - 0.18) < 0.0001)
+        #expect(abs(durations[2].duration - 0.35) < 0.0001)
+        #expect(durations[3].to == .playbackStarted)
+    }
+
+    @Test func voiceLatencyReportHandlesMissingMarksGracefully() {
+        let empty = VoiceLatencyReport(marks: [])
+        #expect(empty.timeToFirstAudio == nil)
+        #expect(empty.segmentDurations().isEmpty)
+        #expect(empty.summaryLine().contains("n/a"))
+
+        let partial = VoiceLatencyReport(marks: [
+            VoiceLatencyMark(kind: .inputFinalized, elapsed: 0.0),
+            VoiceLatencyMark(kind: .llmComplete, elapsed: 0.4)
+        ])
+        #expect(partial.timeToFirstAudio == nil)
+        #expect(partial.segmentDurations().count == 1)
+    }
+
+    @Test func voiceLatencyTrackerRecordsElapsedTimeRelativeToTurnStart() {
+        var currentTime = Date(timeIntervalSince1970: 1_000)
+        let tracker = VoiceLatencyTracker(now: { currentTime })
+
+        tracker.startTurn()
+        currentTime = currentTime.addingTimeInterval(0.2)
+        tracker.record(.llmFirstToken)
+        currentTime = currentTime.addingTimeInterval(0.4)
+        tracker.record(.playbackStarted)
+
+        let report = tracker.finishAndLog()
+        #expect(report.timeToFirstAudio != nil)
+        #expect(abs((report.timeToFirstAudio ?? -1) - 0.6) < 0.0001)
+    }
+
+    @Test func voiceLatencyTrackerIgnoresMarksRecordedBeforeStartTurn() {
+        let tracker = VoiceLatencyTracker()
+        tracker.record(.llmFirstToken)
+        let report = tracker.finishAndLog()
+        #expect(report.orderedMarks.isEmpty)
+    }
+
+    // MARK: - Streaming sentence extraction (LLM -> TTS pipelining)
+
+    @Test func streamingSentenceExtractorEmitsSentenceAsSoonAsAnUnambiguousTerminatorArrives() {
+        var extractor = OllamaStreamingSentenceExtractor()
+
+        #expect(extractor.append("Hello") == [])
+        // The period after a letter (not a digit) is unambiguous, so it is emitted immediately —
+        // this is what lets TTS start on the very next event loop tick instead of waiting for the
+        // next streamed chunk, minimizing time-to-first-audio.
+        #expect(extractor.append(" there.") == ["Hello there."])
+        #expect(extractor.append(" Next.") == ["Next."])
+    }
+
+    @Test func streamingSentenceExtractorHandlesJapaneseTerminatorsImmediately() {
+        var extractor = OllamaStreamingSentenceExtractor()
+
+        // Japanese terminators are unambiguous, so they can be emitted without waiting for a
+        // lookahead character (unlike ".", which could be a decimal point).
+        let emitted = extractor.append("こんにちは。")
+        #expect(emitted == ["こんにちは。"])
+    }
+
+    @Test func streamingSentenceExtractorWithholdsAmbiguousDecimalPeriod() {
+        var extractor = OllamaStreamingSentenceExtractor()
+
+        #expect(extractor.append("Version 3") == [])
+        // "." immediately after a digit, with nothing yet known to follow, is ambiguous (could
+        // become "3.14"): must not be emitted as a sentence end yet.
+        #expect(extractor.append(".") == [])
+        // Once "14 is ready." streams in, the trailing "." after "y" is unambiguous, so the whole
+        // sentence (correctly keeping "3.14" intact) is emitted immediately.
+        #expect(extractor.append("14 is ready.") == ["Version 3.14 is ready."])
+        #expect(extractor.append(" Next.") == ["Next."])
+    }
+
+    @Test func streamingSentenceExtractorWithholdsPeriodImmediatelyAfterDigitAtBufferEnd() {
+        var extractor = OllamaStreamingSentenceExtractor()
+
+        // A "." right after a digit, sitting at the very end of the buffer, must not be treated
+        // as a sentence end — only once we see what follows can we tell it wasn't a decimal point.
+        #expect(extractor.append("It costs 5") == [])
+        #expect(extractor.append(".") == [])
+        // A space (non-digit) after the period disambiguates it as a real sentence end.
+        #expect(extractor.append(" Okay") == ["It costs 5."])
+    }
+
+    @Test func streamingSentenceExtractorAbsorbsClosingQuotesAfterTerminator() {
+        var extractor = OllamaStreamingSentenceExtractor()
+
+        let emitted = extractor.append(#"She said, "Give me a moment." Then she smiled!"#)
+        #expect(emitted == [
+            #"She said, "Give me a moment.""#,
+            "Then she smiled!"
+        ])
+    }
+
+    @Test func streamingSentenceExtractorFlushRemainderReturnsTrailingIncompleteText() {
+        var extractor = OllamaStreamingSentenceExtractor()
+
+        _ = extractor.append("Complete sentence. Trailing clause without punctuation")
+        let remainder = extractor.flushRemainder()
+
+        #expect(remainder == "Trailing clause without punctuation")
+        #expect(extractor.flushRemainder() == nil)
+    }
+
+    @Test func streamingSentenceExtractorNeverEmitsEmptyOrDuplicateSentences() {
+        var extractor = OllamaStreamingSentenceExtractor()
+
+        let firstBatch = extractor.append("First.")
+        let secondBatch = extractor.append(" Second.")
+        #expect(firstBatch == ["First."])
+        #expect(secondBatch == ["Second."])
+        #expect(extractor.flushRemainder() == nil)
+    }
+
+    // MARK: - Speech segmentation: minimized first segment
+
+    @Test func petSpeechSegmenterShrinksOnlyTheFirstSegmentWhenRequested() {
+        // Two sentences, each short enough to stay a single segment under the default maximum
+        // length, so without shrinking the "first segment" spoken would be the entire first
+        // sentence (32 characters) before any audio could start.
+        let text = "今日は天気がとても良くて、公園には人がたくさん集まっていました。それでみんなでお弁当を食べました。"
+
+        let baseline = PetSpeechSegmenter.segments(from: text)
+        #expect(baseline.count == 2)
+        #expect(baseline[0] == "今日は天気がとても良くて、公園には人がたくさん集まっていました。")
+
+        let shrunk = PetSpeechSegmenter.segments(from: text, shrinkFirstSegment: true)
+
+        // Shrinking splits the first baseline segment at its earliest natural pause, so what was
+        // one long first segment becomes two short ones spoken back-to-back.
+        #expect(shrunk.count == baseline.count + 1)
+        #expect(shrunk[0] == "今日は天気がとても良くて、")
+        #expect(shrunk[0].count < baseline[0].count)
+
+        // Every later sentence (the second baseline segment) is completely untouched.
+        #expect(Array(shrunk.dropFirst(2)) == Array(baseline.dropFirst(1)))
+
+        // Rejoining the shrunk pieces recovers exactly the original first segment, so shrinking
+        // never drops or duplicates characters.
+        #expect(shrunk[0] + shrunk[1] == baseline[0])
+    }
+
+    @Test func petSpeechSegmenterShrinkFirstSegmentLeavesShortFirstSegmentUnchanged() {
+        let segments = PetSpeechSegmenter.segments(
+            from: "こんにちは。今日は少し考えています！",
+            shrinkFirstSegment: true
+        )
+
+        #expect(segments == ["こんにちは。", "今日は少し考えています！"])
+    }
+
+    @Test func spokenReplySegmentsShrinkOnlyTheFirstSpokenText() {
+        // First spoken text: shrunk at its earliest natural pause so playback can begin sooner.
+        let first = PetSpeechSegmenter.spokenReplySegments(
+            from: "はい、今日はとても天気が良いですね。",
+            isFirstSpokenText: true
+        )
+        #expect(first.first == "はい、")
+        #expect(first.count >= 2)
+
+        // The same sentence arriving later in the stream keeps its normal granularity.
+        let later = PetSpeechSegmenter.spokenReplySegments(
+            from: "はい、今日はとても天気が良いですね。",
+            isFirstSpokenText: false
+        )
+        #expect(later.first != "はい、")
+    }
+
+    @Test func spokenReplySegmentsSplitLongStreamedSentencesIntoShortPhrases() {
+        // A single long streamed sentence must not become one oversized TTS request: it is
+        // re-split with the same tuning as the full-reply path.
+        let segments = PetSpeechSegmenter.spokenReplySegments(
+            from: "今日は天気がとても良くて、公園には人がたくさん集まっていました。",
+            isFirstSpokenText: false
+        )
+        #expect(segments.count >= 2)
+        #expect(segments.allSatisfy { $0.count <= 19 })
+    }
+
+    @Test func streamedSentenceSegmentsMatchFullReplySegmentation() {
+        // Segmenting sentence-by-sentence (streaming path) must yield exactly the same segments
+        // as segmenting the whole reply at once (fallback path), so TTS request sizes and the
+        // response reader granularity do not depend on which path was taken.
+        let first = "はい、今日はとても天気が良いですね。"
+        let second = "公園に行きましょう。"
+
+        let streamed = PetSpeechSegmenter.spokenReplySegments(from: first, isFirstSpokenText: true)
+            + PetSpeechSegmenter.spokenReplySegments(from: second, isFirstSpokenText: false)
+        let full = PetSpeechSegmenter.spokenReplySegments(from: first + second, isFirstSpokenText: true)
+
+        #expect(streamed == full)
+    }
+
+    @Test func petSpeechOutputResplitsStreamedSentencesBeforeQueueing() {
+        let output = PetSpeechOutput()
+        var completed = false
+        output.beginStreaming { completed = true }
+
+        // First streamed sentence: shrunk lead plus the remainder.
+        output.appendStreamedSentence("はい、今日はとても天気が良いですね。")
+        #expect(output.segments.first == "はい、")
+        #expect(output.segments.count >= 2)
+
+        // A later long sentence is re-split too, and is not shrunk at its head.
+        let countAfterFirst = output.segments.count
+        output.appendStreamedSentence("今日は天気がとても良くて、公園には人がたくさん集まっていました。")
+        #expect(output.segments.count >= countAfterFirst + 2)
+        #expect(output.segments[countAfterFirst] == "今日は天気がとても良くて、")
+
+        output.stop()
+        #expect(!completed)
+        #expect(output.segments.isEmpty)
+    }
+
+    @Test func petSpeechOutputTreatsURLSessionCancellationAsCancellation() {
+        let cancellation = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorCancelled
+        )
+
+        #expect(PetSpeechOutput.isCancellationError(cancellation))
+        #expect(PetSpeechOutput.isCancellationError(CancellationError()))
+        #expect(!PetSpeechOutput.isCancellationError(URLError(.timedOut)))
+    }
+
+    @Test func petSpeechSegmenterShrinkFirstSegmentIsOptOutByDefault() {
+        // A first sentence long enough to have an early comma the shrink logic would use, but
+        // omitting `shrinkFirstSegment` must leave existing callers' output unchanged.
+        let text = "まず状況を確認して、必要な情報をゆっくり整理して、それから次にできることを考えます。"
+        let defaultBehavior = PetSpeechSegmenter.segments(from: text, maximumLength: 80)
+        let explicitOptOut = PetSpeechSegmenter.segments(
+            from: text,
+            maximumLength: 80,
+            shrinkFirstSegment: false
+        )
+        let explicitShrink = PetSpeechSegmenter.segments(
+            from: text,
+            maximumLength: 80,
+            shrinkFirstSegment: true
+        )
+
+        #expect(defaultBehavior == explicitOptOut)
+        #expect(defaultBehavior != explicitShrink)
+        #expect(explicitShrink.first == "まず状況を確認して、")
     }
 
     private func makeTopRedBottomBlueImage() throws -> NSImage {

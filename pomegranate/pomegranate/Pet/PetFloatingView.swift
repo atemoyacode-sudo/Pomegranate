@@ -11,6 +11,7 @@ struct PetFloatingView: View {
     @State private var isPetTouched = false
     @State private var isReaderExpanded = false
     @State private var messageDraft = ""
+    @State private var agentPreferences = PomeAgentPreferenceStore.current
     @FocusState private var isMessageFocused: Bool
 
     init(
@@ -41,6 +42,12 @@ struct PetFloatingView: View {
         .background(.clear)
         .onDisappear {
             voice.cancel()
+        }
+        .onAppear {
+            agentPreferences = PomeAgentPreferenceStore.current
+        }
+        .onChange(of: agentPreferences) {
+            PomeAgentPreferenceStore.current = agentPreferences
         }
     }
 
@@ -95,7 +102,9 @@ struct PetFloatingView: View {
                     voice.toggle()
                 }
 
-                if voice.hasResponse {
+                if voice.pendingApproval != nil {
+                    approvalPanel(compact: true)
+                } else if voice.hasResponse {
                     PetResponseReader(
                         segments: voice.responseSegments,
                         currentIndex: voice.currentResponseSegmentIndex,
@@ -184,13 +193,109 @@ struct PetFloatingView: View {
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
+                if voice.pendingApproval != nil {
+                    approvalPanel(compact: false)
+                }
+
                 generationStatusPanel
 
+                brainSelector
                 expandedComposer
             }
             .frame(maxWidth: 920, maxHeight: .infinity)
             .padding(.horizontal, 24)
         }
+    }
+
+    @ViewBuilder
+    private func approvalPanel(compact: Bool) -> some View {
+        if let approval = voice.pendingApproval {
+            VStack(alignment: .leading, spacing: compact ? 7 : 10) {
+                Label(approval.title, systemImage: "hand.raised.fill")
+                    .font(.system(size: compact ? 11 : 14, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.94))
+
+                if compact {
+                    Text(approval.detail)
+                        .font(.system(size: 9, weight: .regular, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.64))
+                        .lineLimit(3)
+                } else {
+                    ScrollView {
+                        Text(approval.detail)
+                            .font(.system(size: 12, weight: .regular, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.64))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                    }
+                    .frame(maxHeight: 180)
+                }
+
+                HStack(spacing: 8) {
+                    Button("Deny") {
+                        voice.resolvePendingApproval(approved: false)
+                    }
+                    .buttonStyle(.bordered)
+
+                    if compact {
+                        Button("Review details") {
+                            toggleReaderMode()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.white.opacity(0.92))
+                        .foregroundStyle(.black.opacity(0.88))
+                    } else {
+                        Button("Allow once") {
+                            voice.resolvePendingApproval(approved: true)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.white.opacity(0.92))
+                        .foregroundStyle(.black.opacity(0.88))
+                    }
+                }
+                .controlSize(compact ? .mini : .regular)
+            }
+            .padding(compact ? 9 : 14)
+            .frame(width: compact ? 238 : nil, alignment: .leading)
+            .frame(maxWidth: compact ? nil : .infinity, alignment: .leading)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: compact ? 10 : 16, style: .continuous))
+            .background(RoundedRectangle(cornerRadius: compact ? 10 : 16).fill(Color.orange.opacity(0.14)))
+            .overlay(RoundedRectangle(cornerRadius: compact ? 10 : 16).stroke(Color.orange.opacity(0.42), lineWidth: 1))
+            .padding(.horizontal, compact ? 0 : 34)
+        }
+    }
+
+    private var brainSelector: some View {
+        HStack(spacing: 10) {
+            Label(
+                agentPreferences.routingPolicy == .automatic ? "Auto" : "Brain",
+                systemImage: agentPreferences.routingPolicy == .automatic ? "wand.and.stars" : "brain.head.profile"
+            )
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.white.opacity(0.58))
+
+            if agentPreferences.routingPolicy == .manual {
+                Picker("Brain", selection: $agentPreferences.selectedBrain) {
+                    ForEach(PomeBrain.allCases.filter(\.isImplemented)) { brain in
+                        Text(brain.label).tag(brain)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 300)
+            } else {
+                Text("Pome will keep chat local and call \(agentPreferences.automaticExternalBrain.label) for actions.")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.72))
+            }
+
+            Spacer()
+
+            Text(voice.activeBrain.shortLabel)
+                .font(.caption2.monospaced().weight(.bold))
+                .foregroundStyle(.white.opacity(0.54))
+        }
+        .padding(.horizontal, 34)
     }
 
     @ViewBuilder
@@ -390,8 +495,9 @@ struct PetFloatingView: View {
         let emotion = voice.responseEmotion.rawValue.uppercased()
         let intensity = Int((voice.responseEmotionIntensity * 100).rounded())
         let engine = voice.isUsingNeuralVoice ? "NEURAL" : "SYSTEM"
+        let brain = voice.activeBrain.shortLabel
         return voice.isSpeaking
-            ? "\(engine) · \(emotion) \(intensity)%"
-            : "\(emotion) \(intensity)%"
+            ? "\(brain) · \(engine) · \(emotion) \(intensity)%"
+            : "\(brain) · \(emotion) \(intensity)%"
     }
 }

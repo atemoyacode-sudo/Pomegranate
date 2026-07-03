@@ -1,23 +1,59 @@
 import SwiftUI
 
+/// 公式キャラクターの選択画面。ゲームのキャラクター選択のように、
+/// 大きなプレビューへ情報とサムネイル列を重ねる 1 枚構成で、一目で選べるようにする。
 struct OfficialCharacterView: View {
     let core: HesitateCore
     let trilobite: TrilobiteEngine
     let palette: PomegranatePalette
     let animationsPaused: Bool
+    /// 選択キャラクターのアクセント色を親へ通知し、アンビエント背景の光源色に使う。
+    var onAccentChange: ((Color) -> Void)? = nil
 
     @State private var selectedCharacterID = OfficialCharacterCatalog.characters[0].id
     @State private var selectedExpression: OfficialCharacterExpression = .neutral
     @State private var previewScale = 1.22
-    @State private var statusText = "Official characters use sprite clips and cached motion presets."
+    @State private var statusText = ""
     @State private var isVoiceSelectionPresented = false
 
     var body: some View {
-        HStack(spacing: 18) {
-            previewPanel
-            inspectorPanel
+        MotionParameterTimeline(
+            core: core,
+            trilobite: trilobite,
+            isPaused: animationsPaused
+        ) { parameters, date in
+            ZStack {
+                OfficialCharacterRenderer(
+                    character: selectedCharacter,
+                    expression: selectedExpression,
+                    parameters: parameters,
+                    displayScale: previewScale,
+                    animationDate: date
+                )
+                .id(selectedCharacterID)
+                .transition(.opacity.combined(with: .scale(0.96)))
+            }
+            .animation(.spring(duration: 0.45), value: selectedCharacterID)
+            .padding(.top, 10)
+            .padding(.bottom, 128)
+            .padding(.trailing, 170)
         }
-        .frame(maxWidth: 980, maxHeight: 620)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear {
+            onAccentChange?(selectedCharacter.accentColor.color)
+        }
+        .onChange(of: selectedCharacterID) {
+            onAccentChange?(selectedCharacter.accentColor.color)
+        }
+        .overlay(alignment: .topTrailing) {
+            infoBlock
+                .padding(14)
+        }
+        .overlay(alignment: .bottom) {
+            bottomControls
+                .padding(.horizontal, 14)
+                .padding(.bottom, 12)
+        }
         .sheet(isPresented: $isVoiceSelectionPresented) {
             VoiceSelectionView(
                 officialCharacterID: selectedCharacterID,
@@ -34,80 +70,50 @@ struct OfficialCharacterView: View {
         OfficialCharacterCatalog.character(id: selectedCharacterID)
     }
 
-    private var previewPanel: some View {
-        VStack(spacing: 12) {
-            ZStack {
-                MotionParameterTimeline(
-                    core: core,
-                    trilobite: trilobite,
-                    isPaused: animationsPaused
-                ) { parameters, date in
-                    OfficialCharacterRenderer(
-                        character: selectedCharacter,
-                        expression: selectedExpression,
-                        parameters: parameters,
-                        displayScale: previewScale,
-                        animationDate: date
-                    )
-                    .padding(18)
+    private var infoBlock: some View {
+        VStack(alignment: .trailing, spacing: 5) {
+            Text(selectedCharacter.presentation.label.uppercased())
+                .font(.caption2.monospaced().weight(.semibold))
+                .foregroundStyle(selectedCharacter.accentColor.color)
+            Text(selectedCharacter.name.uppercased())
+                .font(.system(size: 30, weight: .heavy, design: .rounded))
+                .foregroundStyle(palette.primaryText)
+            Text(selectedCharacter.note)
+                .font(.caption)
+                .foregroundStyle(palette.secondaryText)
+                .multilineTextAlignment(.trailing)
+                .frame(maxWidth: 190, alignment: .trailing)
+
+            Picker("Expression", selection: $selectedExpression) {
+                ForEach(OfficialCharacterExpression.allCases) { expression in
+                    Text(expression.label).tag(expression)
                 }
             }
-            .frame(minWidth: 520, minHeight: 520)
-            .pomegranateGlassSurface(palette: palette)
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.small)
+            .fixedSize()
+            .padding(.top, 6)
 
-            HStack {
-                Button {
-                    isVoiceSelectionPresented = true
-                } label: {
-                    Label(
-                        PetVoiceSelectionStore.selectedPreset(for: selectedCharacterID).title,
-                        systemImage: "waveform"
-                    )
-                }
-                .buttonStyle(.bordered)
-
-                Button {
-                    savePet()
-                } label: {
-                    Label("Save Pet", systemImage: "sparkles")
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(palette.meterFill)
-
-                Text(statusText)
-                    .font(.caption.monospaced())
+            HStack(spacing: 6) {
+                Slider(value: $previewScale, in: 0.85...1.55)
+                    .controlSize(.mini)
+                    .frame(width: 110)
+                Text("\(Int(previewScale * 100))%")
+                    .font(.caption2.monospaced())
                     .foregroundStyle(palette.secondaryText)
-                    .lineLimit(2)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .pomegranateGlassSurface(
-                palette: palette,
-                isElevated: false
-            )
         }
     }
 
-    private var inspectorPanel: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Official Characters")
-                .font(.headline)
-            Text("2 feminine / 2 masculine, all-ages companion lineup.")
-                .font(.caption)
-                .foregroundStyle(palette.secondaryText)
-
-            Picker("Character", selection: $selectedCharacterID) {
-                ForEach(OfficialCharacterCatalog.characters) { character in
-                    Text(character.name).tag(character.id)
-                }
-            }
-
-            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+    private var bottomControls: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
                 ForEach(OfficialCharacterCatalog.characters) { character in
                     Button {
                         selectedCharacterID = character.id
                     } label: {
-                        OfficialCharacterCard(
+                        OfficialCharacterThumbnail(
                             character: character,
                             isSelected: character.id == selectedCharacterID,
                             palette: palette
@@ -117,39 +123,35 @@ struct OfficialCharacterView: View {
                 }
             }
 
-            Divider()
-
-            Text("Expression")
-                .font(.headline)
-            Picker("Expression", selection: $selectedExpression) {
-                ForEach(OfficialCharacterExpression.allCases) { expression in
-                    Text(expression.label).tag(expression)
+            HStack(spacing: 8) {
+                Button {
+                    isVoiceSelectionPresented = true
+                } label: {
+                    Label(
+                        PetVoiceSelectionStore.selectedPreset(for: selectedCharacterID).title,
+                        systemImage: "waveform"
+                    )
                 }
-            }
-            .pickerStyle(.segmented)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
 
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("Size")
-                        .font(.headline)
-                    Spacer()
-                    Text("\(Int(previewScale * 100))%")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(palette.secondaryText)
+                Button {
+                    savePet()
+                } label: {
+                    Label("Save Pet", systemImage: "sparkles")
                 }
-                Slider(value: $previewScale, in: 0.85...1.55)
+                .buttonStyle(.borderedProminent)
+                .tint(palette.accent)
+                .controlSize(.small)
             }
 
-            Text("Official characters skip per-image rigging. They use cached sprite clips for idle, blink, talk, thinking, surprised, and happy motion, while imported images still use the flexible rigging path.")
-                .font(.caption)
-                .foregroundStyle(palette.secondaryText)
-                .fixedSize(horizontal: false, vertical: true)
-
-            Spacer()
+            if !statusText.isEmpty {
+                Text(statusText)
+                    .font(.caption2)
+                    .foregroundStyle(palette.secondaryText)
+                    .lineLimit(1)
+            }
         }
-        .padding(16)
-        .frame(width: 300)
-        .pomegranateGlassSurface(palette: palette)
     }
 
     private func savePet() {
@@ -163,30 +165,24 @@ struct OfficialCharacterView: View {
     }
 }
 
-private struct OfficialCharacterCard: View {
+private struct OfficialCharacterThumbnail: View {
     let character: OfficialCharacter
     let isSelected: Bool
     let palette: PomegranatePalette
 
     var body: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: 2) {
             OfficialCharacterRenderer(character: character, expression: .neutral, parameters: .neutral)
-                .frame(width: 76, height: 92)
+                .frame(width: 52, height: 58)
 
             Text(character.name)
-                .font(.caption.weight(.semibold))
-            Text(character.presentation.label)
-                .font(.caption2.monospaced())
-                .foregroundStyle(character.accentColor.color)
-            Text(character.note)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .lineLimit(2)
-                .frame(minHeight: 24)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(
+                    isSelected ? character.accentColor.color : palette.secondaryText
+                )
         }
-        .padding(8)
-        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
         .pomegranateGlassTile(
             palette: palette,
             accentColor: character.accentColor.color,

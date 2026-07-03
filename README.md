@@ -15,6 +15,9 @@ This is an early beta/prototype, not a polished product. The project intentional
 - Manual image rigging for imported illustrations.
 - Save/load rig JSON and save a local floating pet.
 - Local Ollama-style conversation scaffolding.
+- Local/on-device and external-agent routing with Codex App Server support.
+- Per-action approval cards for Codex commands, file changes, and extra permissions.
+- Fixed personalities for official characters and an editable personality for imported characters.
 - Optional local neural TTS server scripts.
 
 ## Build
@@ -39,6 +42,21 @@ The neural TTS helper uses a local Python virtual environment that is not commit
 scripts/bootstrap-neural-tts.sh
 scripts/start-neural-tts.sh
 ```
+
+## Optional Codex Agent Mode
+
+Pomegranate stays sandboxed and connects to a Codex App Server running on localhost. Start it from a trusted workspace:
+
+```sh
+cd /path/to/your/workspace
+codex app-server --listen ws://127.0.0.1:4500
+```
+
+This integration is verified against `codex-cli 0.142.0`. Codex currently marks its WebSocket App Server transport as experimental, so retest the connection when upgrading the CLI.
+
+In Pomegranate Settings, choose `Pome brain`, enter the same WebSocket URL, and select the workspace folder. Manual routing lets you choose On-device or Codex for the next message. Automatic routing keeps ordinary conversation on-device and sends file, app, command, and development requests to Codex.
+
+Codex starts in a `read-only` sandbox with `on-request` approvals and the user as reviewer. Pomegranate shows approval cards before commands, file changes, or additional access are granted. Claude Code and Antigravity are represented in the provider model but are not connected in this first implementation.
 
 ## Public Beta Notes
 
@@ -79,4 +97,3 @@ If something looks unusual, there is a reasonable chance that I simply do not kn
 Also, I am still a student.
 
 Thank you for your patience.
-

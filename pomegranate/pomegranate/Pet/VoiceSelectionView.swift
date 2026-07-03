@@ -5,10 +5,12 @@ struct VoiceSelectionView: View {
     let officialCharacterID: String?
     let characterName: String
     let palette: PomegranatePalette
+    let refreshPetOnApply: Bool
     let onDismiss: () -> Void
 
     @State private var selectedPreset: PetVoicePreset
     @State private var speakingRate: Double
+    @State private var customPersonality: String
     @State private var preview = VoicePreviewController()
     @State private var hasUnsavedChanges = false
 
@@ -16,11 +18,13 @@ struct VoiceSelectionView: View {
         officialCharacterID: String?,
         characterName: String,
         palette: PomegranatePalette,
+        refreshPetOnApply: Bool = true,
         onDismiss: @escaping () -> Void
     ) {
         self.officialCharacterID = officialCharacterID
         self.characterName = characterName
         self.palette = palette
+        self.refreshPetOnApply = refreshPetOnApply
         self.onDismiss = onDismiss
         _selectedPreset = State(
             initialValue: PetVoiceSelectionStore.selectedPreset(for: officialCharacterID)
@@ -28,6 +32,7 @@ struct VoiceSelectionView: View {
         _speakingRate = State(
             initialValue: PetVoiceSelectionStore.speakingRate(for: officialCharacterID)
         )
+        _customPersonality = State(initialValue: PetPersonalityStore.customPersonality)
     }
 
     var body: some View {
@@ -41,15 +46,25 @@ struct VoiceSelectionView: View {
                     Text("声を選び、短いサンプルで確かめてから適用できます")
                         .font(.callout)
                         .foregroundStyle(palette.secondaryText)
+                    Text(
+                        officialCharacterID == nil
+                            ? "このキャラクターは人格も自由に設定できます"
+                            : "公式キャラクターの人格は固定されています"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(palette.secondaryText.opacity(0.82))
                 }
 
                 voiceCarousel
                 detailPanel
+                if officialCharacterID == nil {
+                    personalityPanel
+                }
             }
             .padding(.horizontal, 28)
             .padding(.bottom, 28)
         }
-        .frame(width: 820, height: 610)
+        .frame(width: 820, height: officialCharacterID == nil ? 730 : 630)
         .foregroundStyle(palette.primaryText)
         .background(voiceBackground)
         .onChange(of: selectedPreset) {
@@ -60,11 +75,51 @@ struct VoiceSelectionView: View {
             preview.stop()
             hasUnsavedChanges = true
         }
+        .onChange(of: customPersonality) {
+            guard officialCharacterID == nil else { return }
+            hasUnsavedChanges = true
+        }
         .onDisappear {
             preview.stop()
         }
         .focusable()
         .onMoveCommand(perform: moveSelection)
+    }
+
+    private var personalityPanel: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("人格", systemImage: "person.text.rectangle")
+                    .font(.headline)
+                Spacer()
+                Text("\(customPersonality.count)/800")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(palette.secondaryText)
+            }
+
+            TextEditor(text: $customPersonality)
+                .font(.system(size: 13, weight: .regular, design: .rounded))
+                .scrollContentBackground(.hidden)
+                .frame(minHeight: 72, maxHeight: 92)
+                .padding(8)
+                .background(Color.black.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                .onChange(of: customPersonality) {
+                    if customPersonality.count > 800 {
+                        customPersonality = String(customPersonality.prefix(800))
+                    }
+                }
+
+            Text("会話と外部エージェントへの指示に使われます。パスワードや秘密情報は入れないでください。")
+                .font(.caption2)
+                .foregroundStyle(palette.secondaryText.opacity(0.82))
+        }
+        .padding(16)
+        .pomegranateGlassSurface(
+            palette: palette,
+            cornerRadius: 18,
+            borderColor: selectedPreset.accent.color.opacity(0.28),
+            isElevated: false
+        )
     }
 
     private var header: some View {
@@ -293,8 +348,13 @@ struct VoiceSelectionView: View {
             speakingRate: speakingRate,
             for: officialCharacterID
         )
+        if officialCharacterID == nil {
+            PetPersonalityStore.customPersonality = customPersonality
+        }
         hasUnsavedChanges = false
-        PomegranatePetController.shared.showPet()
+        if refreshPetOnApply {
+            PomegranatePetController.shared.showPet()
+        }
         onDismiss()
     }
 

@@ -12,6 +12,7 @@ struct ImageRiggingView: View {
     @State private var document: RigDocument?
     @State private var selectedPartID: RigPart.ID?
     @State private var isRigImporterPresented = false
+    @State private var isVoiceSelectionPresented = false
     @State private var isImageDropTargeted = false
     @State private var isImageAreaActive = false
     @State private var isRigApplied = false
@@ -25,6 +26,17 @@ struct ImageRiggingView: View {
         .frame(maxWidth: 980, maxHeight: 620)
         .fileImporter(isPresented: $isRigImporterPresented, allowedContentTypes: [.json]) { result in
             importRig(result)
+        }
+        .sheet(isPresented: $isVoiceSelectionPresented) {
+            VoiceSelectionView(
+                officialCharacterID: nil,
+                characterName: document?.imageName ?? "Imported character",
+                palette: palette,
+                refreshPetOnApply: false,
+                onDismiss: {
+                    isVoiceSelectionPresented = false
+                }
+            )
         }
     }
 
@@ -111,6 +123,14 @@ struct ImageRiggingView: View {
                     Label(isRigApplied ? "Edit Ranges" : "Apply Rig", systemImage: isRigApplied ? "slider.horizontal.3" : "play.fill")
                 }
                 .disabled(document == nil)
+
+                Button {
+                    isVoiceSelectionPresented = true
+                } label: {
+                    Label("Voice", systemImage: "person.wave.2")
+                }
+                .disabled(image == nil || document == nil)
+                .help("Choose the imported character's voice and personality")
 
                 Button {
                     savePet()

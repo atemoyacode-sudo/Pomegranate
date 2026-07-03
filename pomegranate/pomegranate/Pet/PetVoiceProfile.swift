@@ -539,6 +539,15 @@ struct NeuralSpeechClient {
         return components?.url ?? endpoint
     }
 
+    /// Fire-and-forget warmup for the start of a voice conversation (called when listening
+    /// begins), so the neural TTS model is already loaded by the time the first reply is ready
+    /// to speak. Safe to call even if the local TTS server isn't running: the request simply
+    /// fails silently and the existing `AVSpeechSynthesizer` fallback in `PetSpeechOutput` is
+    /// unaffected either way.
+    func warmUp() {
+        preload(model: Self.irodoriModel)
+    }
+
     private func preload(model: String) {
         let endpoint = preloadEndpoint
         let session = session

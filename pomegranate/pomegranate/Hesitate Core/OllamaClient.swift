@@ -56,6 +56,27 @@ struct OllamaClient {
         messages: [OllamaChatMessage],
         format: JSONValue?
     ) async throws -> String {
+        try await streamingChat(model: model, messages: messages, format: format, onDelta: nil)
+    }
+
+    /// Streams a plain (non-schema) chat response, invoking `onDelta` with each incremental text
+    /// chunk as it arrives so callers can pipeline downstream work (e.g. text-to-speech) instead
+    /// of waiting for the full reply. Used only by the on-device pipelined voice path; the
+    /// fallback chain in `chat(...)` calls the private overload above and never triggers `onDelta`.
+    func chatStream(
+        model: String,
+        messages: [OllamaChatMessage],
+        onDelta: @escaping (String) -> Void
+    ) async throws -> String {
+        try await streamingChat(model: model, messages: messages, format: nil, onDelta: onDelta)
+    }
+
+    private func streamingChat(
+        model: String,
+        messages: [OllamaChatMessage],
+        format: JSONValue?,
+        onDelta: ((String) -> Void)?
+    ) async throws -> String {
         let request = try makeChatRequest(
             model: model,
             messages: messages,
@@ -70,6 +91,7 @@ struct OllamaClient {
         var firstChunkAt: Date?
 
         for try await line in bytes.lines {
+            try Task.checkCancellation()
             guard let data = line.data(using: .utf8), !data.isEmpty else {
                 continue
             }
@@ -92,6 +114,7 @@ struct OllamaClient {
                     firstChunkAt = Date()
                 }
                 content += delta
+                onDelta?(delta)
             }
             if chunk.done == true {
                 break
@@ -177,6 +200,7 @@ struct OllamaClient {
 
 enum OllamaClientError: LocalizedError {
     case invalidResponse
+    case emptyResponse
     case httpError(statusCode: Int, message: String?)
     case noModels
     case noSelectedModel
@@ -186,6 +210,8 @@ enum OllamaClientError: LocalizedError {
         switch self {
         case .invalidResponse:
             "Ollama returned an invalid response."
+        case .emptyResponse:
+            "Ollama returned an empty reply."
         case let .httpError(statusCode, message):
             message ?? "Ollama returned HTTP \(statusCode)."
         case .noModels:
