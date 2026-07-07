@@ -154,7 +154,7 @@ public final class LipSyncAnalyzer: @unchecked Sendable {
         frameRate: Double = 60
     ) -> [LipSyncFrame] {
         guard !samples.isEmpty, sampleRate > 0, frameRate > 0 else { return [] }
-        let frameCount = Int(Double(samples.count) / sampleRate * frameRate)
+        let frameCount = Int(ceil(Double(samples.count) / sampleRate * frameRate))
         var frames: [LipSyncFrame] = []
         frames.reserveCapacity(frameCount)
         for frameIndex in 0..<max(1, frameCount) {

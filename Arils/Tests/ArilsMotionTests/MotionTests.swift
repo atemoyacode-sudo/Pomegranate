@@ -384,3 +384,12 @@ private func sineWave(frequency: Double, amplitude: Float, count: Int, sampleRat
     #expect(frames[15].open > 0.5)  // during the tone
     #expect(frames[55].open < 0.05) // during the silence
 }
+
+@Test func timelineAnalysisIncludesPartialFinalFrame() {
+    let analyzer = LipSyncAnalyzer()
+    let sampleRate = 24_000.0
+    let samples = sineWave(frequency: 300, amplitude: 0.4, count: 24_001, sampleRate: sampleRate)
+    let frames = analyzer.analyzeTimeline(samples: samples, sampleRate: sampleRate, frameRate: 60)
+    #expect(frames.count == 61)
+    #expect(frames.last!.open > 0.5)
+}
