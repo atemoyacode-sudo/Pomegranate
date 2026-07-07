@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import NaturalLanguage
 import Testing
 @testable import pomegranate
 
@@ -17,6 +18,695 @@ struct pomegranateTests {
 
         #expect(immediate.mouthOpen < settled.mouthOpen)
         #expect(settled.state == .surprised)
+    }
+
+    // MARK: - Cherry Connection: cross-fade transitions (A)
+
+    @Test func cherryConnectionCrossFadesPoseFromPreviousStateImmediatelyAfterTransition() async throws {
+        // idle's baseline pose (headTilt -2, eyeScale 1, browLift 0, mouthSlant 0.04) should still
+        // be showing right at `requestedAt`, before the hesitant delay has had any chance to ease
+        // toward thinking's pose (headTilt 8, eyeScale 0.88, browLift -4, mouthSlant -0.12).
+        let core = HesitateCore()
+        #expect(core.snapshot.state == .idle)
+        core.request(.thinking)
+
+        let connection = CherryConnection()
+        let immediate = connection.parameters(from: core.snapshot, at: core.snapshot.requestedAt)
+
+        #expect(abs(immediate.headTilt - (-2)) < 0.01)
+        #expect(abs(immediate.eyeScale - 1) < 0.01)
+        #expect(abs(immediate.browLift - 0) < 0.01)
+        #expect(abs(immediate.mouthSlant - 0.04) < 0.01)
+    }
+
+    @Test func cherryConnectionSettlesPoseIntoNewStateAfterTransitionCompletes() async throws {
+        let core = HesitateCore()
+        core.request(.thinking)
+
+        let connection = CherryConnection()
+        let settled = connection.parameters(
+            from: core.snapshot,
+            at: core.snapshot.requestedAt.addingTimeInterval(2.0)
+        )
+
+        #expect(abs(settled.headTilt - 8) < 0.05)
+        #expect(abs(settled.eyeScale - 0.88) < 0.05)
+        #expect(abs(settled.browLift - (-4)) < 0.05)
+        #expect(abs(settled.mouthSlant - (-0.12)) < 0.05)
+    }
+
+    @Test func cherryConnectionRequestingSameStateDoesNotRetriggerTransition() async throws {
+        let core = HesitateCore()
+        core.request(.thinking)
+        let firstRequestedAt = core.snapshot.requestedAt
+        let firstPreviousState = core.snapshot.previousState
+
+        // Requesting the already-current state again must not reset `previousState`/`requestedAt`
+        // — otherwise a settled pose would jump back into a fresh cross-fade for no reason.
+        core.request(.thinking)
+
+        #expect(core.snapshot.requestedAt == firstRequestedAt)
+        #expect(core.snapshot.previousState == firstPreviousState)
+    }
+
+    @Test func cherryConnectionAmbientBodyLiftStaysContinuousAcrossStateTransition() async throws {
+        // Breathing (bodyLift) must be a pure function of time, unaffected by the hesitant lag.
+        // Under the old behavior (`bodyLift = breathing * lag`), `lag` is exactly 0 at
+        // `requestedAt`, so bodyLift would be pinned to 0 right at the instant of every state
+        // change, no matter what point in the breathing cycle time was at. Holding `awkwardness`
+        // fixed (so only the transition itself varies) and sampling exactly at `requestedAt`
+        // across many phases of the breathing cycle catches that regression: bodyLift must track
+        // the same continuous sine wave whether or not a transition just started.
+        let connection = CherryConnection()
+        let awkwardness = 0.5
+
+        for offsetSeconds in stride(from: 0.0, through: 20.0, by: 1.3) {
+            let requestedAt = Date(timeIntervalSinceReferenceDate: 1_000 + offsetSeconds)
+
+            let steadySnapshot = HesitateSnapshot(
+                state: .idle,
+                previousState: .idle,
+                confidence: 0.58,
+                awkwardness: awkwardness,
+                speechEnergy: 0.10,
+                requestedAt: requestedAt.addingTimeInterval(-30)
+            )
+            let justTransitionedSnapshot = HesitateSnapshot(
+                state: .surprised,
+                previousState: .idle,
+                confidence: 0.18,
+                awkwardness: awkwardness,
+                speechEnergy: 0.68,
+                requestedAt: requestedAt
+            )
+
+            let steady = connection.parameters(from: steadySnapshot, at: requestedAt)
+            let justTransitioned = connection.parameters(from: justTransitionedSnapshot, at: requestedAt)
+
+            #expect(abs(justTransitioned.bodyLift - steady.bodyLift) < 0.01)
+        }
+    }
+
+    // MARK: - Cherry Connection: unified deterministic blinking (B)
+
+    @Test func cherryConnectionBlinkAmountIsDeterministicForTheSameSnapshotAndTime() async throws {
+        let core = HesitateCore()
+        let connection = CherryConnection()
+        let date = core.snapshot.requestedAt.addingTimeInterval(12.345)
+
+        let first = connection.parameters(from: core.snapshot, at: date)
+        let second = connection.parameters(from: core.snapshot, at: date)
+
+        #expect(first.eyeOpen == second.eyeOpen)
+    }
+
+    @Test func cherryConnectionBlinksRoughlyEveryTwoToSixSeconds() async throws {
+        // Sample eyeOpen densely over two minutes and count how many times it dips into a
+        // "blinking" region (a proxy for a blink event peak). With an average interval of
+        // 3.2 - awkwardness*0.8 seconds (plus an occasional low-probability double-blink), the
+        // number of blink events across 120 seconds should land in a broad, non-brittle band
+        // around the expected count rather than being wildly sparse or dense.
+        let core = HesitateCore()
+        let connection = CherryConnection()
+        let start = core.snapshot.requestedAt.addingTimeInterval(10) // clear of the startup transition blink
+        let duration = 120.0
+        let step = 0.01
+
+        var blinkEventCount = 0
+        var wasBlinking = false
+        var sampleTime = 0.0
+        while sampleTime < duration {
+            let parameters = connection.parameters(
+                from: core.snapshot,
+                at: start.addingTimeInterval(sampleTime)
+            )
+            let isBlinking = parameters.eyeOpen < 0.5
+            if isBlinking && !wasBlinking {
+                blinkEventCount += 1
+            }
+            wasBlinking = isBlinking
+            sampleTime += step
+        }
+
+        let averageInterval = 3.2 - core.snapshot.awkwardness * 0.8
+        let expectedCount = duration / averageInterval
+        // Allow generous slack for jitter and the occasional double-blink inflating the count.
+        #expect(Double(blinkEventCount) > expectedCount * 0.5)
+        #expect(Double(blinkEventCount) < expectedCount * 1.8)
+    }
+
+    @Test func cherryConnectionEyeOpenReachesNearFullClosureAtBlinkPeaks() async throws {
+        // The blink waveform should still be able to fully close the eye (eyeOpen close to the
+        // 0.05 floor) at its peak, confirming the gaussian blink shape survived unification.
+        let core = HesitateCore()
+        let connection = CherryConnection()
+        let start = core.snapshot.requestedAt.addingTimeInterval(10)
+
+        var minimumEyeOpen = Double.greatestFiniteMagnitude
+        var sampleTime = 0.0
+        while sampleTime < 30 {
+            let parameters = connection.parameters(
+                from: core.snapshot,
+                at: start.addingTimeInterval(sampleTime)
+            )
+            minimumEyeOpen = min(minimumEyeOpen, parameters.eyeOpen)
+            sampleTime += 0.005
+        }
+
+        #expect(minimumEyeOpen < 0.15)
+    }
+
+    // MARK: - Cherry Connection: motion context integration (D)
+
+    @Test func cherryConnectionContextFreeOverloadsStayIdenticalAndSkipTheOverlay() async throws {
+        // ContentView's preview path never passes a `MotionContext` — it must keep producing
+        // exactly the pre-D output (no ambient touch/speaking overlay folded in), which is why
+        // the context-free overloads route through `coreParameters` directly rather than through
+        // the context-aware entry point with a `.preview` context.
+        let core = HesitateCore()
+        core.request(.thinking)
+        let connection = CherryConnection()
+        let date = core.snapshot.requestedAt.addingTimeInterval(3.7)
+
+        let legacy = connection.parameters(from: core.snapshot, at: date)
+        let viaTrilobiteOverload = connection.parameters(from: core.snapshot, trilobite: .inactive, at: date)
+
+        #expect(legacy.bodyLift == viaTrilobiteOverload.bodyLift)
+        #expect(legacy.headTilt == viaTrilobiteOverload.headTilt)
+        #expect(legacy.headBob == viaTrilobiteOverload.headBob)
+        #expect(legacy.eyeScale == viaTrilobiteOverload.eyeScale)
+        #expect(legacy.mouthSlant == viaTrilobiteOverload.mouthSlant)
+        #expect(legacy.browLift == viaTrilobiteOverload.browLift)
+        #expect(legacy.cheekWarmth == viaTrilobiteOverload.cheekWarmth)
+        #expect(legacy.mouthOpen == viaTrilobiteOverload.mouthOpen)
+        #expect(legacy.eyeOpen == viaTrilobiteOverload.eyeOpen)
+    }
+
+    @Test func cherryConnectionAllFalseContextReproducesOldPetFloatingViewUntouchedOverlay() async throws {
+        // The old `petParameters(at:touched:)` always applied its ambient overlay terms
+        // (`sin(t*1.45)*2.6` on bodyLift, `sin(t*0.72)*2.8` on headTilt, etc.) regardless of
+        // `touched`/`isSpeaking`/`isListening` — those flags only switched which *variant* of the
+        // overlay played. So an all-false `MotionContext` must still show the overlay applied
+        // (i.e. differ from the context-free path), matching the old pet-only behavior exactly.
+        let core = HesitateCore()
+        let connection = CherryConnection()
+        let date = core.snapshot.requestedAt.addingTimeInterval(3.7)
+        let t = date.timeIntervalSinceReferenceDate
+
+        let contextFree = connection.parameters(from: core.snapshot, trilobite: .inactive, at: date)
+        let allFalseContext = connection.parameters(
+            from: core.snapshot,
+            trilobite: .inactive,
+            context: MotionContext(touched: false, isSpeaking: false, isListening: false),
+            at: date
+        )
+        let viaPreviewContext = connection.parameters(
+            from: core.snapshot,
+            trilobite: .inactive,
+            context: .preview,
+            at: date
+        )
+
+        let expectedBodyLift = contextFree.bodyLift + sin(t * 1.45) * 2.6
+        let expectedHeadTilt = contextFree.headTilt + sin(t * 0.72) * 2.8
+
+        #expect(abs(allFalseContext.bodyLift - expectedBodyLift) < 0.0001)
+        #expect(abs(allFalseContext.headTilt - expectedHeadTilt) < 0.0001)
+        #expect(allFalseContext.bodyLift == viaPreviewContext.bodyLift)
+        #expect(allFalseContext.headTilt == viaPreviewContext.headTilt)
+    }
+
+    @Test func cherryConnectionTouchedContextAppliesHappyBounceAndWiderEyes() async throws {
+        // Touched context should reproduce the old PetFloatingView touched overlay: a wider-eyed
+        // look (eyeScale >= 1.08) and extra cheek warmth (>= 0.72), ported verbatim from the old
+        // `petParameters(at:touched:)`.
+        let core = HesitateCore()
+        let connection = CherryConnection()
+        let date = core.snapshot.requestedAt.addingTimeInterval(5.0)
+
+        let touchedParameters = connection.parameters(
+            from: core.snapshot,
+            trilobite: .inactive,
+            context: MotionContext(touched: true),
+            at: date
+        )
+        let untouchedParameters = connection.parameters(
+            from: core.snapshot,
+            trilobite: .inactive,
+            context: .preview,
+            at: date
+        )
+
+        #expect(touchedParameters.eyeScale >= 1.08 - 0.0001)
+        #expect(touchedParameters.cheekWarmth >= 0.72 - 0.0001)
+        #expect(touchedParameters.eyeScale >= untouchedParameters.eyeScale)
+    }
+
+    @Test func cherryConnectionSpeakingContextOverridesMouthOpen() async throws {
+        // While `isSpeaking` with no `speechEnergy` supplied (the phase-E fallback path — no live
+        // audio signal available yet), mouthOpen should follow the legacy
+        // `0.18 + abs(sin(t*8.4))*0.48` sine flap, matching the original ported mouth-chatter
+        // override from the old speaking overlay.
+        let core = HesitateCore()
+        let connection = CherryConnection()
+        let date = core.snapshot.requestedAt.addingTimeInterval(8.25)
+        let t = date.timeIntervalSinceReferenceDate
+
+        let parameters = connection.parameters(
+            from: core.snapshot,
+            trilobite: .inactive,
+            context: MotionContext(isSpeaking: true),
+            at: date
+        )
+
+        let expectedFloor = 0.18 + abs(sin(t * 8.4)) * 0.48
+        #expect(parameters.mouthOpen >= expectedFloor - 0.0001)
+    }
+
+    // MARK: - Phase E: real-audio-driven mouth flap
+
+    @Test func cherryConnectionUsesEnergyMappingWhenSpeechEnergyIsSupplied() async throws {
+        // Once a live `speechEnergy` value is available, mouthOpen must follow
+        // `SpeechEnergyMouthMapping.mouthOpen(forEnergy:)` rather than the legacy sine flap.
+        let core = HesitateCore()
+        let connection = CherryConnection()
+        let date = core.snapshot.requestedAt.addingTimeInterval(8.25)
+
+        let lowEnergy = connection.parameters(
+            from: core.snapshot,
+            trilobite: .inactive,
+            context: MotionContext(isSpeaking: true, speechEnergy: 0.05),
+            at: date
+        )
+        let highEnergy = connection.parameters(
+            from: core.snapshot,
+            trilobite: .inactive,
+            context: MotionContext(isSpeaking: true, speechEnergy: 0.95),
+            at: date
+        )
+
+        let expectedLow = SpeechEnergyMouthMapping.mouthOpen(forEnergy: 0.05)
+        let expectedHigh = SpeechEnergyMouthMapping.mouthOpen(forEnergy: 0.95)
+
+        #expect(abs(lowEnergy.mouthOpen - expectedLow) < 0.0001)
+        #expect(abs(highEnergy.mouthOpen - expectedHigh) < 0.0001)
+        #expect(highEnergy.mouthOpen > lowEnergy.mouthOpen)
+    }
+
+    @Test func speechEnergyMouthMappingIsMonotonicAndClosesNearZeroEnergy() {
+        // The energy->mouthOpen curve must be monotonic in energy, and stay close to its
+        // near-closed floor at zero energy (never fully snapping shut to 0, matching other resting
+        // mouthOpen baselines elsewhere in CherryConnection).
+        var previous = SpeechEnergyMouthMapping.mouthOpen(forEnergy: 0)
+        #expect(abs(previous - SpeechEnergyMouthMapping.closedFloor) < 0.0001)
+
+        for energyTenth in 1...10 {
+            let energy = Double(energyTenth) / 10.0
+            let value = SpeechEnergyMouthMapping.mouthOpen(forEnergy: energy)
+            #expect(value >= previous)
+            #expect(value <= SpeechEnergyMouthMapping.openCeiling + 0.0001)
+            previous = value
+        }
+    }
+
+    @Test func speechEnergyMouthMappingClampsOutOfRangeEnergy() {
+        #expect(SpeechEnergyMouthMapping.mouthOpen(forEnergy: -5) == SpeechEnergyMouthMapping.closedFloor)
+        #expect(abs(SpeechEnergyMouthMapping.mouthOpen(forEnergy: 5) - SpeechEnergyMouthMapping.openCeiling) < 0.0001)
+    }
+
+    @Test func speechEnergyEnvelopeAttacksFasterThanItReleases() {
+        // Stepping toward a higher target should move further in one step than stepping the same
+        // distance toward a lower target, given the same elapsed time — i.e. attack is snappier
+        // than release, so the mouth opens quickly but eases closed instead of snapping shut.
+        let deltaTime = 0.05
+
+        var risingEnvelope = SpeechEnergyEnvelope()
+        risingEnvelope = risingEnvelope.stepping(toward: 1.0, deltaTime: deltaTime)
+
+        var fallingEnvelope = SpeechEnergyEnvelope(value: 1.0)
+        fallingEnvelope = fallingEnvelope.stepping(toward: 0.0, deltaTime: deltaTime)
+
+        let attackDistance = risingEnvelope.value
+        let releaseDistance = 1.0 - fallingEnvelope.value
+
+        #expect(attackDistance > releaseDistance)
+    }
+
+    @Test func speechEnergyEnvelopeConvergesToTargetOverTime() {
+        var envelope = SpeechEnergyEnvelope()
+        for _ in 0..<200 {
+            envelope = envelope.stepping(toward: 0.7, deltaTime: 1.0 / 30.0)
+        }
+        #expect(abs(envelope.value - 0.7) < 0.01)
+
+        for _ in 0..<200 {
+            envelope = envelope.stepping(toward: 0.1, deltaTime: 1.0 / 30.0)
+        }
+        #expect(abs(envelope.value - 0.1) < 0.01)
+    }
+
+    @Test func speechEnergyEnvelopeNormalizedLevelMapsDecibelsMonotonically() {
+        let silent = SpeechEnergyEnvelope.normalizedLevel(fromDecibels: -80, silenceFloor: -50)
+        let mid = SpeechEnergyEnvelope.normalizedLevel(fromDecibels: -25, silenceFloor: -50)
+        let loud = SpeechEnergyEnvelope.normalizedLevel(fromDecibels: 0, silenceFloor: -50)
+
+        #expect(silent == 0)
+        #expect(mid > 0 && mid < 1)
+        #expect(abs(loud - 1) < 0.0001)
+    }
+
+    @Test func systemVoicePseudoEnergyRisesThenDecaysWithinThePulse() {
+        let duration = 0.4
+        let start = PetSpeechOutput.systemVoicePseudoEnergy(elapsed: 0, pulseDuration: duration)
+        let peak = PetSpeechOutput.systemVoicePseudoEnergy(elapsed: duration * 0.15, pulseDuration: duration)
+        let end = PetSpeechOutput.systemVoicePseudoEnergy(elapsed: duration, pulseDuration: duration)
+
+        #expect(peak > start)
+        #expect(peak > end)
+    }
+
+    @Test func cherryConnectionListeningMouthStaysQuietRegardlessOfMicLevel() async throws {
+        // Listening must not carry mouth chatter tied to the *user's* mic level — the pet is
+        // listening, not talking. mouthOpen while listening should sit at the flat resting value
+        // (0.12) regardless of `trilobite.audioLevel`, unlike the old behavior where chatter scaled
+        // with the listening resting energy (0.72) and (via `currentInputEnergy`) the live mic
+        // level too.
+        let connection = CherryConnection()
+        let snapshot = HesitateSnapshot(
+            state: .listening,
+            previousState: .listening,
+            confidence: 0.5,
+            awkwardness: 0.3,
+            speechEnergy: 0.72,
+            requestedAt: Date(timeIntervalSinceReferenceDate: 0)
+        )
+
+        var quietTrilobite = TrilobiteInputSnapshot.inactive
+        quietTrilobite.audioLevel = 0
+        var loudTrilobite = TrilobiteInputSnapshot.inactive
+        loudTrilobite.audioLevel = 1.0
+
+        var sampleTime = 50.0
+        while sampleTime < 60.0 {
+            let date = Date(timeIntervalSinceReferenceDate: sampleTime)
+            let quiet = connection.parameters(from: snapshot, trilobite: quietTrilobite, at: date)
+            let loud = connection.parameters(from: snapshot, trilobite: loudTrilobite, at: date)
+
+            #expect(abs(quiet.mouthOpen - 0.12) < 0.0001)
+            #expect(abs(loud.mouthOpen - 0.12) < 0.0001)
+            sampleTime += 0.3
+        }
+    }
+
+    @Test func cherryConnectionListeningNodsMoreWithHigherMicLevel() async throws {
+        // In place of mouth chatter, listening should show a small extra head-bob "nod" that
+        // amplifies with the mic level, capped modestly (per spec, up to roughly +2 on headBob).
+        let connection = CherryConnection()
+        let snapshot = HesitateSnapshot(
+            state: .listening,
+            previousState: .listening,
+            confidence: 0.5,
+            awkwardness: 0.3,
+            speechEnergy: 0.72,
+            requestedAt: Date(timeIntervalSinceReferenceDate: 0)
+        )
+
+        func headBobRange(audioLevel: Double) -> ClosedRange<Double> {
+            var trilobite = TrilobiteInputSnapshot.inactive
+            trilobite.audioLevel = audioLevel
+            var minBob = Double.greatestFiniteMagnitude
+            var maxBob = -Double.greatestFiniteMagnitude
+            var sampleTime = 50.0
+            while sampleTime < 60.0 {
+                let parameters = connection.parameters(
+                    from: snapshot,
+                    trilobite: trilobite,
+                    at: Date(timeIntervalSinceReferenceDate: sampleTime)
+                )
+                minBob = min(minBob, parameters.headBob)
+                maxBob = max(maxBob, parameters.headBob)
+                sampleTime += 0.05
+            }
+            return minBob...maxBob
+        }
+
+        let quietRange = headBobRange(audioLevel: 0)
+        let loudRange = headBobRange(audioLevel: 1.0)
+
+        let quietSpan = quietRange.upperBound - quietRange.lowerBound
+        let loudSpan = loudRange.upperBound - loudRange.lowerBound
+
+        #expect(loudSpan > quietSpan)
+        // Amplitude stays modest: the extra nod term is capped at 2.0 in amplitude, so the total
+        // span shouldn't blow up disproportionately versus the quiet baseline.
+        #expect(loudSpan - quietSpan < 4.5)
+    }
+
+    @Test func cherryConnectionPropagatesIsSpeakingFromContextOnly() async throws {
+        // `MotionParameters.isSpeaking` must reflect `MotionContext.isSpeaking` exactly (not be
+        // derived from mouthOpen's magnitude), and every context-free overload must default it to
+        // false so renderers never infer speech from ambient mouth chatter alone.
+        let core = HesitateCore()
+        let connection = CherryConnection()
+        let date = core.snapshot.requestedAt.addingTimeInterval(5.0)
+
+        let contextFree = connection.parameters(from: core.snapshot, at: date)
+        #expect(contextFree.isSpeaking == false)
+
+        let notSpeaking = connection.parameters(
+            from: core.snapshot,
+            trilobite: .inactive,
+            context: MotionContext(isSpeaking: false),
+            at: date
+        )
+        #expect(notSpeaking.isSpeaking == false)
+
+        let speaking = connection.parameters(
+            from: core.snapshot,
+            trilobite: .inactive,
+            context: MotionContext(isSpeaking: true),
+            at: date
+        )
+        #expect(speaking.isSpeaking == true)
+    }
+
+    // MARK: - Cherry Connection: saccadic gaze model (C)
+
+    @Test func cherryConnectionGazeIsDeterministicForSameSnapshotAndTime() async throws {
+        let core = HesitateCore()
+        let connection = CherryConnection()
+        let date = core.snapshot.requestedAt.addingTimeInterval(42.5)
+
+        let first = connection.parameters(from: core.snapshot, at: date)
+        let second = connection.parameters(from: core.snapshot, at: date)
+
+        #expect(first.gazeX == second.gazeX)
+        #expect(first.gazeY == second.gazeY)
+    }
+
+    @Test func cherryConnectionGazeMostlyHoldsStillDuringFixations() async throws {
+        // Sample gaze densely over a long idle window and measure frame-to-frame movement. Most
+        // samples should show only small jitter (fixation), with movement above the jitter band
+        // only during the brief saccade windows — i.e. "mostly still" should dominate.
+        let core = HesitateCore()
+        let connection = CherryConnection()
+        let start = core.snapshot.requestedAt.addingTimeInterval(20) // clear of transition blend
+        let duration = 60.0
+        let step = 0.02
+
+        var previous: (x: Double, y: Double)?
+        var stillSampleCount = 0
+        var totalSampleCount = 0
+        var sampleTime = 0.0
+        while sampleTime < duration {
+            let parameters = connection.parameters(from: core.snapshot, at: start.addingTimeInterval(sampleTime))
+            if let previous {
+                let movement = abs(parameters.gazeX - previous.x) + abs(parameters.gazeY - previous.y)
+                totalSampleCount += 1
+                if movement < 0.6 {
+                    stillSampleCount += 1
+                }
+            }
+            previous = (parameters.gazeX, parameters.gazeY)
+            sampleTime += step
+        }
+
+        let stillFraction = Double(stillSampleCount) / Double(totalSampleCount)
+        #expect(stillFraction > 0.7)
+    }
+
+    @Test func cherryConnectionGazeSaccadesCompleteQuickly() async throws {
+        // During a saccade, the gaze should traverse from one fixation point to the next within a
+        // short window (<= ~0.2s), rather than smoothly drifting over seconds like the old
+        // continuous sine-wave gaze.
+        let core = HesitateCore()
+        let connection = CherryConnection()
+        let start = core.snapshot.requestedAt.addingTimeInterval(20)
+        let duration = 40.0
+        let step = 0.01
+
+        var previous: (time: Double, x: Double, y: Double)?
+        var maxSaccadeSpanForLargeJump = 0.0
+        var sampleTime = 0.0
+        var largeJumpStartTime: Double?
+        while sampleTime < duration {
+            let parameters = connection.parameters(from: core.snapshot, at: start.addingTimeInterval(sampleTime))
+            if let previous {
+                let movement = abs(parameters.gazeX - previous.x) + abs(parameters.gazeY - previous.y)
+                if movement > 1.0 {
+                    if largeJumpStartTime == nil {
+                        largeJumpStartTime = previous.time
+                    }
+                } else if let jumpStart = largeJumpStartTime {
+                    maxSaccadeSpanForLargeJump = max(maxSaccadeSpanForLargeJump, previous.time - jumpStart)
+                    largeJumpStartTime = nil
+                }
+            }
+            previous = (sampleTime, parameters.gazeX, parameters.gazeY)
+            sampleTime += step
+        }
+
+        // Idle's saccade duration is 0.16s; allow slack for sampling granularity and jitter.
+        #expect(maxSaccadeSpanForLargeJump < 0.35)
+    }
+
+    @Test func cherryConnectionGazeStateRangesStayWithinSpecifiedBounds() async throws {
+        // Long-run sample of each state's gaze and confirm min/max stay within the specified
+        // fixation ranges (plus jitter/saccade overshoot slack).
+        func sampleRange(state: MotionState, duration: Double, audioLevel: Double = 0) -> (xRange: ClosedRange<Double>, yRange: ClosedRange<Double>) {
+            let connection = CherryConnection()
+            let snapshot = HesitateSnapshot(
+                state: state,
+                previousState: state,
+                confidence: 0.5,
+                awkwardness: 0.5,
+                speechEnergy: 0.3,
+                requestedAt: Date(timeIntervalSinceReferenceDate: 0)
+            )
+            var trilobite = TrilobiteInputSnapshot.inactive
+            trilobite.audioLevel = audioLevel
+
+            var minX = Double.greatestFiniteMagnitude
+            var maxX = -Double.greatestFiniteMagnitude
+            var minY = Double.greatestFiniteMagnitude
+            var maxY = -Double.greatestFiniteMagnitude
+            var sampleTime = 100.0 // clear of the requestedAt transition
+            while sampleTime < 100.0 + duration {
+                let parameters = connection.parameters(
+                    from: snapshot,
+                    trilobite: trilobite,
+                    at: Date(timeIntervalSinceReferenceDate: sampleTime)
+                )
+                minX = min(minX, parameters.gazeX)
+                maxX = max(maxX, parameters.gazeX)
+                minY = min(minY, parameters.gazeY)
+                maxY = max(maxY, parameters.gazeY)
+                sampleTime += 0.02
+            }
+            return (minX...maxX, minY...maxY)
+        }
+
+        let idle = sampleRange(state: .idle, duration: 120)
+        #expect(idle.xRange.lowerBound > -10)
+        #expect(idle.xRange.upperBound < 10)
+        #expect(idle.yRange.lowerBound > -5)
+        #expect(idle.yRange.upperBound < 5)
+
+        let thinking = sampleRange(state: .thinking, duration: 120)
+        #expect(thinking.xRange.lowerBound > -16)
+        #expect(thinking.xRange.upperBound < -4)
+        #expect(thinking.yRange.lowerBound > 1)
+        #expect(thinking.yRange.upperBound < 9)
+
+        let listening = sampleRange(state: .listening, duration: 60)
+        #expect(listening.xRange.lowerBound > -6)
+        #expect(listening.xRange.upperBound < 6)
+        #expect(listening.yRange.lowerBound > -4)
+        #expect(listening.yRange.upperBound < 4)
+
+        let listeningLoud = sampleRange(state: .listening, duration: 60, audioLevel: 1.0)
+        #expect(listeningLoud.xRange.upperBound - listeningLoud.xRange.lowerBound
+            >= listening.xRange.upperBound - listening.xRange.lowerBound - 0.5)
+
+        let surprised = sampleRange(state: .surprised, duration: 20)
+        #expect(surprised.xRange.lowerBound > -4)
+        #expect(surprised.xRange.upperBound < 4)
+        #expect(surprised.yRange.lowerBound > -4)
+        #expect(surprised.yRange.upperBound < 4)
+    }
+
+    @Test func cherryConnectionTouchedGazeBiasesUpward() async throws {
+        // Touched context biases idle's gaze fixation center upward (yCenter around -2) versus
+        // the untouched idle center (0).
+        let connection = CherryConnection()
+        let snapshot = HesitateSnapshot(
+            state: .idle,
+            previousState: .idle,
+            confidence: 0.5,
+            awkwardness: 0.3,
+            speechEnergy: 0.1,
+            requestedAt: Date(timeIntervalSinceReferenceDate: 0)
+        )
+
+        var touchedYSum = 0.0
+        var untouchedYSum = 0.0
+        var sampleCount = 0.0
+        var sampleTime = 50.0
+        while sampleTime < 130.0 {
+            let touched = connection.parameters(
+                from: snapshot,
+                trilobite: .inactive,
+                context: MotionContext(touched: true),
+                at: Date(timeIntervalSinceReferenceDate: sampleTime)
+            )
+            let untouched = connection.parameters(
+                from: snapshot,
+                trilobite: .inactive,
+                context: .preview,
+                at: Date(timeIntervalSinceReferenceDate: sampleTime)
+            )
+            touchedYSum += touched.gazeY
+            untouchedYSum += untouched.gazeY
+            sampleCount += 1
+            sampleTime += 0.5
+        }
+
+        #expect(touchedYSum / sampleCount < untouchedYSum / sampleCount)
+    }
+
+    @Test func cherryConnectionGazeDoesNotJumpAtStateTransitionMoment() async throws {
+        // At the exact moment a transition is requested (`lag == 0`), gaze must equal the
+        // previous state's gaze model value, not jump straight to the new state's — otherwise the
+        // pet's eyes would visibly snap the instant a new state is requested.
+        let core = HesitateCore()
+        #expect(core.snapshot.state == .idle)
+
+        // Let idle settle for a while so we're mid-fixation/saccade cycle, not at t=0.
+        let requestTime = core.snapshot.requestedAt.addingTimeInterval(37.0)
+
+        let connection = CherryConnection()
+        let idleOnlySnapshot = HesitateSnapshot(
+            state: .idle,
+            previousState: .idle,
+            confidence: core.snapshot.confidence,
+            awkwardness: core.snapshot.awkwardness,
+            speechEnergy: core.snapshot.speechEnergy,
+            requestedAt: core.snapshot.requestedAt
+        )
+        let transitionSnapshot = HesitateSnapshot(
+            state: .thinking,
+            previousState: .idle,
+            confidence: 0.36,
+            awkwardness: 0.72,
+            speechEnergy: 0.34,
+            requestedAt: requestTime
+        )
+
+        let idleGaze = connection.parameters(from: idleOnlySnapshot, at: requestTime)
+        let justTransitioned = connection.parameters(from: transitionSnapshot, at: requestTime)
+
+        #expect(abs(justTransitioned.gazeX - idleGaze.gazeX) < 0.01)
+        #expect(abs(justTransitioned.gazeY - idleGaze.gazeY) < 0.01)
     }
 
     @Test func manualAndAutomaticBrainRoutingStayExplicit() {
@@ -733,18 +1423,73 @@ struct pomegranateTests {
         #expect(!instruction.contains("Take a breath before answering"))
     }
 
-    @Test func neuralSpeechRoutesJapaneseAndEnglishByPreference() {
+    @Test func neuralSpeechRoutesAllLanguagesByEngineChoice() {
+        // `modelName(engine:)` no longer takes the text being spoken: routing is purely by the
+        // engine preference, so it is the same for every language (Japanese, English, Chinese,
+        // etc.) — Irodori is no longer auto-selected for Japanese.
+        #expect(NeuralSpeechClient.modelName(engine: .system) == nil)
         #expect(
-            NeuralSpeechClient.modelName(for: "こんにちは", englishEngine: .system)
-                == NeuralSpeechClient.irodoriModel
-        )
-        #expect(
-            NeuralSpeechClient.modelName(for: "Hello", englishEngine: .system) == nil
-        )
-        #expect(
-            NeuralSpeechClient.modelName(for: "Hello", englishEngine: .qwen)
+            NeuralSpeechClient.modelName(engine: .qwen)
                 == NeuralSpeechClient.qwenEnglishModel
         )
+    }
+
+    @Test func neuralSpeechLanguageCodeReturnsKnownLanguagesWithHighConfidence() {
+        #expect(NeuralSpeechClient.languageCode(for: "こんにちは、元気ですか？") == "Japanese")
+        #expect(NeuralSpeechClient.languageCode(for: "Hello, how are you today?") == "English")
+        #expect(NeuralSpeechClient.languageCode(for: "你好，最近怎么样？") == "Chinese")
+        #expect(NeuralSpeechClient.languageCode(for: "안녕하세요, 잘 지내세요?") == "Korean")
+        #expect(NeuralSpeechClient.languageCode(for: "Bonjour, comment ça va aujourd'hui ?") == "French")
+        #expect(NeuralSpeechClient.languageCode(for: "Hallo, wie geht es dir heute?") == "German")
+        #expect(NeuralSpeechClient.languageCode(for: "Hola, ¿cómo estás hoy?") == "Spanish")
+    }
+
+    @Test func neuralSpeechLanguageCodeFallsBackToAutoWhenUnsure() {
+        // Empty/whitespace-only text has no dominant language, so the server/model's own
+        // auto-detection should be used instead of guessing.
+        #expect(NeuralSpeechClient.languageCode(for: "") == "auto")
+        #expect(NeuralSpeechClient.languageCode(for: "   ") == "auto")
+        #expect(NeuralSpeechClient.languageCode(for: "Hello") == "auto")
+        #expect(NeuralSpeechClient.languageCode(for: "承知。準備完了。") == "auto")
+    }
+
+    @Test func systemVoiceLanguageMapsMajorLanguagesToBCP47Locales() {
+        #expect(PetSpeechOutput.voiceLanguage(for: "こんにちは、元気ですか？") == "ja-JP")
+        #expect(PetSpeechOutput.voiceLanguage(for: "Hello, how are you today?") == "en-US")
+        #expect(PetSpeechOutput.voiceLanguage(for: "你好，最近怎么样？") == "zh-CN")
+        #expect(PetSpeechOutput.voiceLanguage(for: "안녕하세요, 잘 지내세요?") == "ko-KR")
+        #expect(PetSpeechOutput.voiceLanguage(for: "Bonjour, comment ça va aujourd'hui ?") == "fr-FR")
+        #expect(PetSpeechOutput.voiceLanguage(for: "Hallo, wie geht es dir heute?") == "de-DE")
+        #expect(PetSpeechOutput.voiceLanguage(for: "Hola, ¿cómo estás hoy?") == "es-ES")
+    }
+
+    @Test func systemVoiceLanguageUsesSafeFallbackWhenUnsure() {
+        #expect(PetSpeechOutput.voiceLanguage(for: "") == "en-US")
+        #expect(PetSpeechOutput.voiceLanguage(for: "   ") == "en-US")
+        #expect(PetSpeechOutput.voiceLanguage(for: "承知。準備完了。") == "ja-JP")
+    }
+
+    @Test func speechLanguageContextUsesWholeReplyAndLatchesHighConfidenceLanguage() {
+        var context = PetSpeechLanguageContext()
+        context.observe("承知。準備完了。")
+        #expect(context.detectedLanguage == nil)
+        #expect(context.neuralLanguageCode == "auto")
+        #expect(context.systemVoiceLanguage == "ja-JP")
+
+        context.observe("このまま続けます。")
+        #expect(context.detectedLanguage == .japanese)
+        #expect(context.neuralLanguageCode == "Japanese")
+        #expect(context.systemVoiceLanguage == "ja-JP")
+
+        context.observe("This later segment must not change the reply voice.")
+        #expect(context.detectedLanguage == .japanese)
+        #expect(context.neuralLanguageCode == "Japanese")
+        #expect(context.systemVoiceLanguage == "ja-JP")
+    }
+
+    @Test func systemEngineSkipsNeuralSpeechAttempt() {
+        #expect(!PetSpeechOutput.shouldAttemptNeuralVoice(engine: .system))
+        #expect(PetSpeechOutput.shouldAttemptNeuralVoice(engine: .qwen))
     }
 
     @Test func speechTranscriptAccumulatorPreservesLastNonEmptyResult() {
@@ -767,6 +1512,63 @@ struct pomegranateTests {
 
         #expect(decoded == document)
         #expect(decoded.parts.map(\.kind) == [.body, .head, .hair, .leftEye, .rightEye, .mouth])
+    }
+
+    // MARK: - Rigged character pivot alignment
+
+    @Test func headAnchoredRotationPreservesDistanceFromThePivot() {
+        // Rotating a point around a pivot must be a rigid transform: the distance between the
+        // point and the pivot stays constant regardless of the rotation angle. This is the core
+        // invariant that keeps a head-attached part (eye/mouth/hair) riding along the same
+        // circular arc as the head outline instead of drifting away from it as headTilt grows.
+        let pivot = CGPoint(x: 100, y: 200)
+        let point = CGPoint(x: 130, y: 210)
+        let restingDistance = hypot(point.x - pivot.x, point.y - pivot.y)
+
+        for degrees in stride(from: -20.0, through: 20.0, by: 2.5) {
+            let rotated = RiggedCharacterRenderer.headAnchoredRotation(point: point, pivot: pivot, degrees: degrees)
+            let rotatedDistance = hypot(rotated.x - pivot.x, rotated.y - pivot.y)
+            #expect(abs(rotatedDistance - restingDistance) < 0.0001)
+        }
+    }
+
+    @Test func headAnchoredRotationIsIdentityAtZeroDegrees() {
+        let pivot = CGPoint(x: 50, y: 60)
+        let point = CGPoint(x: 70, y: 40)
+
+        let rotated = RiggedCharacterRenderer.headAnchoredRotation(point: point, pivot: pivot, degrees: 0)
+
+        #expect(abs(rotated.x - point.x) < 0.0001)
+        #expect(abs(rotated.y - point.y) < 0.0001)
+    }
+
+    @Test func headAnchoredRotationKeepsEyeAndMouthOffsetsFromHeadConstantAcrossTilt() {
+        // Regression test for the rigged-character "ずれ" bug: before this fix, each head-attached
+        // part rotated around its own independent anchorPoint, so the vector from (say) the left
+        // eye to the head pivot changed length/direction as headTilt grew — the eye visibly
+        // separated from the head. After the fix, every head-attached part's *pivot-relative*
+        // offset is rotated by the exact same rigid transform as the head, so the offset from any
+        // head-attached part to the head pivot, measured in the pivot's rotated frame, stays
+        // constant across tilt angles.
+        let pivot = CGPoint(x: 195, y: 300)
+        let restingEyePoint = CGPoint(x: 160, y: 270)
+        let restingMouthPoint = CGPoint(x: 195, y: 340)
+
+        let restingEyeVector = (dx: restingEyePoint.x - pivot.x, dy: restingEyePoint.y - pivot.y)
+        let restingMouthVector = (dx: restingMouthPoint.x - pivot.x, dy: restingMouthPoint.y - pivot.y)
+        let restingEyeDistance = hypot(restingEyeVector.dx, restingEyeVector.dy)
+        let restingMouthDistance = hypot(restingMouthVector.dx, restingMouthVector.dy)
+
+        for degrees in [-8.0, -4.0, 0.0, 4.0, 8.0] {
+            let rotatedEye = RiggedCharacterRenderer.headAnchoredRotation(point: restingEyePoint, pivot: pivot, degrees: degrees)
+            let rotatedMouth = RiggedCharacterRenderer.headAnchoredRotation(point: restingMouthPoint, pivot: pivot, degrees: degrees)
+
+            let rotatedEyeDistance = hypot(rotatedEye.x - pivot.x, rotatedEye.y - pivot.y)
+            let rotatedMouthDistance = hypot(rotatedMouth.x - pivot.x, rotatedMouth.y - pivot.y)
+
+            #expect(abs(rotatedEyeDistance - restingEyeDistance) < 0.0001)
+            #expect(abs(rotatedMouthDistance - restingMouthDistance) < 0.0001)
+        }
     }
 
     @Test func layerExtractorUsesTopOriginLikeOverlay() {
@@ -931,7 +1733,7 @@ struct pomegranateTests {
     }
 
     @Test func officialSpriteTimelineSelectsStateClips() {
-        let listening = MotionParameters(
+        var listening = MotionParameters(
             state: .listening,
             bodyLift: 0,
             headTilt: 0,
@@ -945,7 +1747,7 @@ struct pomegranateTests {
             browLift: 0,
             cheekWarmth: 0.25
         )
-        let surprised = MotionParameters(
+        var surprised = MotionParameters(
             state: .surprised,
             bodyLift: 0,
             headTilt: 0,
@@ -963,9 +1765,47 @@ struct pomegranateTests {
         #expect(OfficialSpriteTimeline.clip(for: .neutral, parameters: .neutral) == .idle)
         #expect(OfficialSpriteTimeline.clip(for: .happy, parameters: .neutral) == .happy)
         #expect(OfficialSpriteTimeline.clip(for: .thinking, parameters: .neutral) == .thinking)
-        #expect(OfficialSpriteTimeline.clip(for: .neutral, parameters: listening) == .talk)
+        // `listening`/`surprised` here intentionally leave `isSpeaking == false` (its default) to
+        // prove that a high `mouthOpen` alone (ambient chatter) no longer forces the `talk` clip
+        // (see `officialSpriteTimelineNeverTalksFromAmbientChatterWithoutSpeaking` below for the
+        // full regression coverage of the old bug).
+        #expect(OfficialSpriteTimeline.clip(for: .neutral, parameters: listening) != .talk)
         #expect(OfficialSpriteTimeline.clip(for: .neutral, parameters: surprised) == .surprised)
         #expect(!OfficialSpriteClip.talk.frames.isEmpty)
+
+        listening.isSpeaking = true
+        #expect(OfficialSpriteTimeline.clip(for: .neutral, parameters: listening) == .talk)
+        surprised.isSpeaking = true
+        // `surprised` always wins over speaking, matching the pre-existing precedence.
+        #expect(OfficialSpriteTimeline.clip(for: .neutral, parameters: surprised) == .surprised)
+    }
+
+    @Test func officialSpriteTimelineNeverTalksFromAmbientChatterWithoutSpeaking() {
+        // Regression test for the "口が状態やモーションによって移動する" bug: CherryConnection's
+        // ambient mouth chatter (ported from `mouthOpen(time:energy:state:)`) can legitimately
+        // exceed the old mouthOpen-magnitude thresholds while thinking (resting energy 0.34, max
+        // mouthOpen ~0.44) or listening (resting energy 0.72, max mouthOpen ~0.84) without any
+        // real speech happening. The clip must stay off `talk` in both cases unless
+        // `isSpeaking` is explicitly set.
+        var thinking = MotionParameters.neutral
+        thinking.state = .thinking
+
+        for mouthOpen in stride(from: 0.0, through: 1.0, by: 0.05) {
+            thinking.mouthOpen = mouthOpen
+            #expect(OfficialSpriteTimeline.clip(for: .thinking, parameters: thinking) != .talk)
+        }
+
+        var listening = MotionParameters.neutral
+        listening.state = .listening
+
+        for mouthOpen in stride(from: 0.0, through: 1.0, by: 0.05) {
+            listening.mouthOpen = mouthOpen
+            #expect(OfficialSpriteTimeline.clip(for: .neutral, parameters: listening) != .talk)
+        }
+
+        listening.mouthOpen = 0.9
+        listening.isSpeaking = true
+        #expect(OfficialSpriteTimeline.clip(for: .neutral, parameters: listening) == .talk)
     }
 
     @Test func officialSpriteTimelineFullyClosesForcedBlink() {
@@ -973,6 +1813,29 @@ struct pomegranateTests {
         parameters.eyeOpen = 0
 
         #expect(OfficialSpriteTimeline.blinkAmount(at: 0, parameters: parameters) == 1)
+    }
+
+    @Test func officialSpriteTimelineBlinkAmountHasNoPeriodicComponentOfItsOwn() {
+        // Blinking is unified into Cherry Connection's single source of truth: the sprite
+        // timeline must only translate the already-blinked `eyeOpen` value into closure amount,
+        // never run an independent cycle that could fight with it. With eyeOpen held wide open,
+        // blinkAmount should stay at 0 across an entire cycle of the old 4.6s periodic blink,
+        // instead of periodically forcing a blink on its own.
+        var parameters = MotionParameters.neutral
+        parameters.eyeOpen = 1
+
+        for time in stride(from: 0.0, through: 9.2, by: 0.2) {
+            #expect(OfficialSpriteTimeline.blinkAmount(at: time, parameters: parameters) == 0)
+        }
+    }
+
+    @Test func officialSpriteTimelineBlinkAmountTracksEyeOpenProportionally() {
+        var parameters = MotionParameters.neutral
+        parameters.eyeOpen = 0.11 // halfway to fully closed, within the 0.22 forced-blink band
+
+        let amount = OfficialSpriteTimeline.blinkAmount(at: 3.0, parameters: parameters)
+
+        #expect(abs(amount - 0.5) < 0.01)
     }
 
     // MARK: - Voice latency tracking
@@ -1516,5 +2379,31 @@ private final class OllamaClientURLProtocol: URLProtocol, @unchecked Sendable {
         let response = responses.removeFirst()
         stubResponsesByHost[host] = responses
         return response
+    }
+}
+
+// MARK: - Aril Bridge persistence
+
+struct ArilBridgePersistenceTests {
+    @Test func savedPetCharacterRoundTripsArilsArchiveData() throws {
+        let payload = SavedPetCharacter(
+            document: nil,
+            imageData: nil,
+            officialCharacterID: nil,
+            officialExpression: nil,
+            arilsArchiveData: Data([1, 2, 3, 4])
+        )
+        let data = try JSONEncoder().encode(payload)
+        let decoded = try JSONDecoder().decode(SavedPetCharacter.self, from: data)
+        #expect(decoded.arilsArchiveData == Data([1, 2, 3, 4]))
+    }
+
+    @Test func savedPetCharacterDecodesLegacyJSONWithoutArilsField() throws {
+        // Pets saved before the Arils integration have no arilsArchiveData key
+        // and must keep decoding (and keep using the classic renderer).
+        let legacy = Data(#"{"officialCharacterID":"pome"}"#.utf8)
+        let decoded = try JSONDecoder().decode(SavedPetCharacter.self, from: legacy)
+        #expect(decoded.arilsArchiveData == nil)
+        #expect(decoded.officialCharacterID == "pome")
     }
 }

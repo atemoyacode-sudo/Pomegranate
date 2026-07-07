@@ -1,5 +1,4 @@
 import AppKit
-import QuartzCore
 import SwiftUI
 
 @MainActor
@@ -127,15 +126,11 @@ final class PomegranatePetController {
             petWindow.isMovableByWindowBackground = true
         }
 
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.28
-            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            petWindow.animator().setFrame(targetFrame, display: true)
-        }
+        petWindow.setFrame(targetFrame, display: true)
     }
 
     private func makeContentView(for asset: SavedPetCharacter) -> NSHostingView<PetFloatingView> {
-        NSHostingView(
+        let hostingView = NSHostingView(
             rootView: PetFloatingView(
                 asset: asset,
                 onClose: { [weak self] in
@@ -146,6 +141,11 @@ final class PomegranatePetController {
                 }
             )
         )
+        // The panel owns its compact/full-screen frame. Allowing NSHostingView to
+        // resize the window from the root view's intrinsic size can re-enter the
+        // AppKit constraint update cycle while the panel frame is changing.
+        hostingView.sizingOptions = []
+        return hostingView
     }
 }
 

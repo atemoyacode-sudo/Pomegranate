@@ -122,6 +122,14 @@ final class PetVoiceConversation {
         speechOutput.isUsingNeuralVoice
     }
 
+    /// Real-audio playback energy (phase E), relayed from `PetSpeechOutput.playbackEnergy` for
+    /// `PetFloatingView.petParameters` to fold into `MotionContext.speechEnergy`. `nil` means no
+    /// live signal is available right now (nothing playing, or an unsupported playback path), in
+    /// which case `CherryConnection` falls back to its legacy sine-wave mouth flap.
+    var speechPlaybackEnergy: Double? {
+        speechOutput.playbackEnergy
+    }
+
     var canAcceptTextInput: Bool {
         phase != .listening
     }

@@ -12,6 +12,7 @@ struct PetFloatingView: View {
     @State private var isReaderExpanded = false
     @State private var messageDraft = ""
     @State private var agentPreferences = PomeAgentPreferenceStore.current
+    @State private var isWindowVisible = true
     @FocusState private var isMessageFocused: Bool
 
     init(
@@ -40,6 +41,11 @@ struct PetFloatingView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(.clear)
+        .background(
+            WindowOcclusionObserver { isVisible in
+                isWindowVisible = isVisible
+            }
+        )
         .onDisappear {
             voice.cancel()
         }
@@ -51,32 +57,63 @@ struct PetFloatingView: View {
         }
     }
 
+    /// Chooses how often the floating pet's motion timeline redraws, trading animation
+    /// smoothness for CPU/GPU usage when the pet is not being actively watched or interacted
+    /// with. Because every motion value in `CherryConnection`/`petParameters` is a pure function
+    /// of absolute time, switching cadence (or pausing/resuming) never causes a visual jump —
+    /// the next tick just resumes the same continuous curve at the new wall-clock time.
+    private var petTimelineSchedule: AnimationTimelineSchedule {
+        guard isWindowVisible else {
+            return .animation(minimumInterval: nil, paused: true)
+        }
+
+        let isActive = voice.isActive || isPetTouched || voice.pendingApproval != nil
+        return .animation(minimumInterval: isActive ? nil : 1.0 / 30.0, paused: false)
+    }
+
     private var compactPet: some View {
         ZStack(alignment: .topTrailing) {
             VStack(spacing: 6) {
                 ZStack(alignment: .top) {
-                    TimelineView(.animation) { context in
-                        let parameters = petParameters(at: context.date, touched: isPetTouched)
+                    // Imported characters saved with the Arils engine render
+                    // through it directly: the engine drives its own display
+                    // loop, so it lives outside the TimelineView motion path.
+                    if let arilsArchiveData = asset.arilsArchiveData, asset.officialCharacter == nil {
+                        ArilsPetView(
+                            archiveData: arilsArchiveData,
+                            voice: voice,
+                            onTap: {
+                                NSApp.activate(ignoringOtherApps: true)
+                                voice.toggle()
+                            }
+                        )
+                        .frame(width: 190, height: 230)
+                        .scaleEffect(characterScale, anchor: .bottom)
+                        .animation(.spring(response: 0.28, dampingFraction: 0.58), value: characterScale)
+                    } else {
+                        TimelineView(petTimelineSchedule) { context in
+                            let parameters = petParameters(at: context.date, touched: isPetTouched)
 
-                        if let character = asset.officialCharacter {
-                            OfficialCharacterRenderer(
-                                character: character,
-                                expression: asset.officialExpression ?? .neutral,
-                                parameters: parameters,
-                                animationDate: context.date
-                            )
-                            .frame(width: 190, height: 230)
-                            .scaleEffect(characterScale, anchor: .bottom)
-                            .animation(.spring(response: 0.28, dampingFraction: 0.58), value: characterScale)
-                        } else if let image = cachedImage, let document = asset.document {
-                            RiggedCharacterRenderer(
-                                image: image,
-                                document: document,
-                                parameters: parameters
-                            )
-                            .frame(width: 190, height: 230)
-                            .scaleEffect(characterScale, anchor: .bottom)
-                            .animation(.spring(response: 0.28, dampingFraction: 0.58), value: characterScale)
+                            if let character = asset.officialCharacter {
+                                OfficialCharacterRenderer(
+                                    character: character,
+                                    expression: asset.officialExpression ?? .neutral,
+                                    parameters: parameters,
+                                    animationDate: context.date
+                                )
+                                .frame(width: 190, height: 230)
+                                .scaleEffect(characterScale, anchor: .bottom)
+                                .animation(.spring(response: 0.28, dampingFraction: 0.58), value: characterScale)
+                            } else if let image = cachedImage, let document = asset.document {
+                                RiggedCharacterRenderer(
+                                    image: image,
+                                    document: document,
+                                    parameters: parameters
+                                )
+                                .frame(width: 190, height: 230)
+                                .scaleEffect(characterScale, anchor: .bottom)
+                                .animation(.spring(response: 0.28, dampingFraction: 0.58), value: characterScale)
+                            }
                         }
                     }
 
@@ -392,9 +429,7 @@ struct PetFloatingView: View {
     }
 
     private func toggleReaderMode() {
-        withAnimation(.easeInOut(duration: 0.28)) {
-            isReaderExpanded.toggle()
-        }
+        isReaderExpanded.toggle()
         onReaderModeChange(isReaderExpanded)
     }
 
@@ -416,30 +451,13 @@ struct PetFloatingView: View {
     }
 
     private func petParameters(at date: Date, touched: Bool) -> MotionParameters {
-        let t = date.timeIntervalSinceReferenceDate
-        let blinkPhase = t.truncatingRemainder(dividingBy: 4.4)
-        let blink = touched || voice.isListening ? 1.08 : blinkPhase > 4.22 ? 0.12 : 1.0
-        let happyBounce = touched ? abs(sin(t * 7.4)) * -5.0 : 0
-        var parameters = connection.parameters(from: voice.core.snapshot, at: date)
-
-        parameters.bodyLift += sin(t * 1.45) * 2.6 + happyBounce
-        parameters.headTilt += touched ? sin(t * 4.1) * 4.2 : sin(t * 0.72) * 2.8
-        parameters.headBob += sin(t * (touched ? 4.8 : 1.85)) * (touched ? 3.2 : 1.8)
-        parameters.eyeOpen = min(parameters.eyeOpen, blink)
-        parameters.eyeScale = max(parameters.eyeScale, touched ? 1.08 : 1)
-        parameters.gazeX += touched ? sin(t * 3.3) * 2.4 : sin(t * 0.55) * 4.2
-        parameters.gazeY += touched ? -2.0 + cos(t * 3.8) : cos(t * 0.44) * 2.4
-
-        if voice.isSpeaking {
-            parameters.mouthOpen = max(parameters.mouthOpen, 0.18 + abs(sin(t * 8.4)) * 0.48)
-        } else if touched {
-            parameters.mouthOpen = max(parameters.mouthOpen, 0.22 + max(0, sin(t * 8.0)) * 0.10)
-        }
-
-        parameters.mouthSlant += touched ? 0.28 : sin(t * 0.5) * 0.18
-        parameters.browLift += touched ? 4.0 : 0.12
-        parameters.cheekWarmth = max(parameters.cheekWarmth, touched ? 0.72 : 0.3)
-        return parameters
+        let context = MotionContext(
+            touched: touched,
+            isSpeaking: voice.isSpeaking,
+            isListening: voice.isListening,
+            speechEnergy: voice.isSpeaking ? voice.speechPlaybackEnergy : nil
+        )
+        return connection.parameters(from: voice.core.snapshot, trilobite: .inactive, context: context, at: date)
     }
 
     private var characterScale: CGFloat {
@@ -499,5 +517,75 @@ struct PetFloatingView: View {
         return voice.isSpeaking
             ? "\(brain) · \(engine) · \(emotion) \(intensity)%"
             : "\(brain) · \(emotion) \(intensity)%"
+    }
+}
+
+/// Invisible helper that locates the hosting `NSWindow` once it is attached and reports whether
+/// the window is at least partially visible (`occlusionState.contains(.visible)`), so
+/// `PetFloatingView` can stop redrawing its motion timeline while fully hidden behind other
+/// windows or on an inactive Space. Uses `NSWindow.didChangeOcclusionStateNotification` rather
+/// than polling.
+private struct WindowOcclusionObserver: NSViewRepresentable {
+    let onVisibilityChange: (Bool) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let view = TrackingView()
+        view.onWindowAvailable = { window in
+            context.coordinator.observe(window: window, onVisibilityChange: onVisibilityChange)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    final class Coordinator {
+        private var observer: NSObjectProtocol?
+
+        func observe(window: NSWindow, onVisibilityChange: @escaping (Bool) -> Void) {
+            guard observer == nil else {
+                return
+            }
+
+            // `observe` is reached from `viewDidMoveToWindow`, which can run inside a SwiftUI
+            // view update — defer the initial report so the `@State` write never happens
+            // mid-update.
+            DispatchQueue.main.async { [weak window] in
+                guard let window else {
+                    return
+                }
+                onVisibilityChange(window.occlusionState.contains(.visible))
+            }
+            observer = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeOcclusionStateNotification,
+                object: window,
+                queue: .main
+            ) { [weak window] _ in
+                guard let window else {
+                    return
+                }
+                onVisibilityChange(window.occlusionState.contains(.visible))
+            }
+        }
+
+        deinit {
+            if let observer {
+                NotificationCenter.default.removeObserver(observer)
+            }
+        }
+    }
+
+    private final class TrackingView: NSView {
+        var onWindowAvailable: ((NSWindow) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let window {
+                onWindowAvailable?(window)
+            }
+        }
     }
 }

@@ -51,30 +51,54 @@ struct PomegranatePalette {
 struct PomegranateAmbientBackground: View {
     let accent: Color
     let isDark: Bool
+    let lightPosition: CGPoint?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        ZStack {
-            (isDark
-                ? Color(red: 0.05, green: 0.05, blue: 0.065)
-                : Color(red: 0.955, green: 0.945, blue: 0.945))
-
-            Circle()
-                .fill(accent.opacity(isDark ? 0.22 : 0.13))
-                .frame(width: 560, height: 560)
-                .blur(radius: 130)
-                .offset(y: -60)
-
-            Circle()
-                .fill(accent.opacity(isDark ? 0.12 : 0.07))
-                .frame(width: 900, height: 900)
-                .blur(radius: 180)
-                .offset(y: 160)
-
-            LinearGradient(
-                colors: [Color.white.opacity(isDark ? 0.045 : 0.40), .clear],
-                startPoint: .top,
-                endPoint: .center
+        GeometryReader { geometry in
+            let restingPosition = CGPoint(
+                x: geometry.size.width * 0.5,
+                y: geometry.size.height * 0.42
             )
+            let targetPosition = reduceMotion
+                ? restingPosition
+                : lightPosition ?? restingPosition
+            let trailingPosition = CGPoint(
+                x: restingPosition.x + ((targetPosition.x - restingPosition.x) * 0.48),
+                y: restingPosition.y + ((targetPosition.y - restingPosition.y) * 0.48) + 180
+            )
+
+            ZStack {
+                (isDark
+                    ? Color(red: 0.05, green: 0.05, blue: 0.065)
+                    : Color(red: 0.955, green: 0.945, blue: 0.945))
+
+                Circle()
+                    .fill(accent.opacity(isDark ? 0.22 : 0.13))
+                    .frame(width: 560, height: 560)
+                    .blur(radius: 130)
+                    .position(targetPosition)
+                    .animation(
+                        .spring(response: 0.42, dampingFraction: 0.82, blendDuration: 0.12),
+                        value: targetPosition
+                    )
+
+                Circle()
+                    .fill(accent.opacity(isDark ? 0.12 : 0.07))
+                    .frame(width: 900, height: 900)
+                    .blur(radius: 180)
+                    .position(trailingPosition)
+                    .animation(
+                        .spring(response: 0.72, dampingFraction: 0.86, blendDuration: 0.18),
+                        value: trailingPosition
+                    )
+
+                LinearGradient(
+                    colors: [Color.white.opacity(isDark ? 0.045 : 0.40), .clear],
+                    startPoint: .top,
+                    endPoint: .center
+                )
+            }
         }
         .ignoresSafeArea()
         .animation(.easeInOut(duration: 1.1), value: accent)

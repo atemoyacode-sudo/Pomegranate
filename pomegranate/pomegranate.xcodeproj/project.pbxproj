@@ -6,6 +6,10 @@
 	objectVersion = 77;
 	objects = {
 
+/* Begin PBXBuildFile section */
+		A9115AA12FC5E82A00000001 /* Arils in Frameworks */ = {isa = PBXBuildFile; productRef = A9115AA22FC5E82A00000002 /* Arils */; };
+/* End PBXBuildFile section */
+
 /* Begin PBXContainerItemProxy section */
 		87F539F52FC5E82A000593FE /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
@@ -52,6 +56,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A9115AA12FC5E82A00000001 /* Arils in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -112,6 +117,7 @@
 			);
 			name = pomegranate;
 			packageProductDependencies = (
+				A9115AA22FC5E82A00000002 /* Arils */,
 			);
 			productName = pomegranate;
 			productReference = 87F539E72FC5E828000593FE /* pomegranate.app */;
@@ -195,6 +201,9 @@
 			);
 			mainGroup = 87F539DE2FC5E828000593FE;
 			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				A9115AA32FC5E82A00000003 /* XCLocalSwiftPackageReference "../Arils" */,
+			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 87F539E82FC5E828000593FE /* Products */;
 			projectDirPath = "";
@@ -412,7 +421,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.1.0;
+				MARKETING_VERSION = 0.2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = dev.pomegranate.prototype;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
@@ -448,7 +457,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.1.0;
+				MARKETING_VERSION = 0.2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = dev.pomegranate.prototype;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				REGISTER_APP_GROUPS = YES;
@@ -470,7 +479,7 @@
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				MACOSX_DEPLOYMENT_TARGET = 26.5;
-				MARKETING_VERSION = 0.1.0;
+				MARKETING_VERSION = 0.2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = dev.pomegranate.prototypeTests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = NO;
@@ -491,7 +500,7 @@
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				MACOSX_DEPLOYMENT_TARGET = 26.5;
-				MARKETING_VERSION = 0.1.0;
+				MARKETING_VERSION = 0.2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = dev.pomegranate.prototypeTests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = NO;
@@ -510,7 +519,7 @@
 				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
-				MARKETING_VERSION = 0.1.0;
+				MARKETING_VERSION = 0.2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = dev.pomegranate.prototypeUITests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = NO;
@@ -529,7 +538,7 @@
 				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
-				MARKETING_VERSION = 0.1.0;
+				MARKETING_VERSION = 0.2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = dev.pomegranate.prototypeUITests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = NO;
@@ -581,6 +590,20 @@
 			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		A9115AA32FC5E82A00000003 /* XCLocalSwiftPackageReference "../Arils" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = "../Arils";
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		A9115AA22FC5E82A00000002 /* Arils */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = Arils;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = 87F539DF2FC5E828000593FE /* Project object */;
 }

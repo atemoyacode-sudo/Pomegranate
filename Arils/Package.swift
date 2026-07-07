@@ -1,0 +1,45 @@
+// swift-tools-version: 6.0
+import PackageDescription
+
+let package = Package(
+    name: "Arils",
+    platforms: [
+        .macOS(.v14)
+    ],
+    products: [
+        // Single umbrella product so the host app (Pomegranate) only ever links one library.
+        .library(name: "Arils", targets: ["Arils"]),
+        .executable(name: "arils-demo", targets: ["ArilsDemo"]),
+    ],
+    targets: [
+        // Pure math, geometry, and the parameter model. No Apple framework dependencies
+        // beyond Foundation/simd so it stays portable and trivially testable.
+        .target(name: "ArilsCore"),
+
+        // Rig document model, deformation evaluation, and the automatic rigging pipeline
+        // (subject mask, face layout estimation, layer extraction, binding synthesis).
+        .target(name: "ArilsRig", dependencies: ["ArilsCore"]),
+
+        // Motion generation: idle motion, blink, gaze, lip sync, petting reaction,
+        // and the sway physics simulator. Depends only on ArilsCore so the motion
+        // system can be reused against any rig implementation.
+        .target(name: "ArilsMotion", dependencies: ["ArilsCore"]),
+
+        // Metal renderer and AppKit view. Consumes evaluated vertices from ArilsRig.
+        // Shaders are compiled at runtime from source (ShaderSource.swift), so
+        // building never requires the separately-downloaded Metal Toolchain.
+        .target(name: "ArilsRender", dependencies: ["ArilsCore", "ArilsRig"]),
+
+        // Umbrella facade: CharacterEngine ties rigging, motion, and rendering together
+        // and exposes the one-call API the host app uses.
+        .target(name: "Arils", dependencies: ["ArilsCore", "ArilsRig", "ArilsMotion", "ArilsRender"]),
+
+        // Standalone demo app: `swift run arils-demo`.
+        .executableTarget(name: "ArilsDemo", dependencies: ["Arils"]),
+
+        .testTarget(name: "ArilsCoreTests", dependencies: ["ArilsCore"]),
+        .testTarget(name: "ArilsRigTests", dependencies: ["ArilsRig"]),
+        .testTarget(name: "ArilsMotionTests", dependencies: ["ArilsMotion"]),
+        .testTarget(name: "ArilsTests", dependencies: ["Arils"]),
+    ]
+)

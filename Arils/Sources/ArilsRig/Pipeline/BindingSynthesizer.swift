@@ -1,0 +1,156 @@
+import CoreGraphics
+import Foundation
+import simd
+
+import ArilsCore
+
+/// Turns a `PartPlan` into a complete `AvatarRig`: meshes, parenting, pivots,
+/// deformation bindings, and physics channels.
+///
+/// This is the "puppet knowledge" of the automatic pipeline — every gain here
+/// is a fraction of the part's own size, so the same rules work at any image
+/// resolution. Tune here, not in the evaluator.
+public enum BindingSynthesizer {
+    public static func makeRig(plan: PartPlan) -> AvatarRig {
+        // Sub-rects of the body used by sway regions, normalized within body rect.
+        let bodyRect = plan.subjectRect
+        let neckV = bodyRect.height > 0
+            ? Float((plan.neckY - bodyRect.minY) / bodyRect.height)
+            : 0.4
+        let shoulderBandTop = Interpolation.clamp(neckV - 0.02, 0...0.9)
+        let hairStripTop = Interpolation.clamp(neckV - 0.05, 0...0.9)
+        let armStripTop = Interpolation.clamp(neckV + 0.22, 0...0.95)
+
+        func region(_ x: Float, _ y: Float, _ w: Float, _ h: Float) -> CGRect {
+            CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(w), height: CGFloat(h))
+        }
+
+        let body = AvatarPart(
+            id: "body",
+            kind: .body,
+            parentID: nil,
+            rect: bodyRect,
+            pivot: SIMD2(0.5, 1.0),
+            zOrder: 0,
+            mesh: .grid(rect: bodyRect, columns: 12, rows: 16),
+            deformations: [
+                // Breath lifts the whole upper body from the base; the head
+                // inherits the rise through the parent chain.
+                .scale(parameter: .breath, pivot: SIMD2(0.5, 1.0), gainX: 0.004, gainY: 0.011),
+                .rotate(parameter: .bodyAngleZ, pivot: SIMD2(0.5, 1.0), degreesPerUnit: 0.35),
+                .translate(parameter: .bodyAngleX, gainX: 0.004, gainY: 0),
+                // bodyY positive lifts; image y grows downward.
+                .translate(parameter: .bodyY, gainX: 0, gainY: -0.012),
+                .regionSway(
+                    parameter: .shoulderY,
+                    region: region(0.05, shoulderBandTop, 0.9, 0.18),
+                    axis: .vertical, profile: .bell, gain: -0.012
+                ),
+                // Long back/side hair approximated as side strips of the body
+                // silhouette (see PartKind.hairBack for the design note).
+                .regionSway(
+                    parameter: .hairBackSway,
+                    region: region(0, hairStripTop, 0.30, 1 - hairStripTop),
+                    axis: .horizontal, profile: .rampDown, gain: 0.012
+                ),
+                .regionSway(
+                    parameter: .hairBackSway,
+                    region: region(0.70, hairStripTop, 0.30, 1 - hairStripTop),
+                    axis: .horizontal, profile: .rampDown, gain: 0.012
+                ),
+                .regionSway(
+                    parameter: .armLeftSway,
+                    region: region(0, armStripTop, 0.28, 1 - armStripTop),
+                    axis: .horizontal, profile: .rampDown, gain: 0.008
+                ),
+                .regionSway(
+                    parameter: .armRightSway,
+                    region: region(0.72, armStripTop, 0.28, 1 - armStripTop),
+                    axis: .horizontal, profile: .rampDown, gain: 0.008
+                ),
+            ]
+        )
+
+        let head = AvatarPart(
+            id: "head",
+            kind: .head,
+            parentID: "body",
+            rect: plan.headRect,
+            pivot: SIMD2(0.5, 0.98), // the neck
+            zOrder: 10,
+            mesh: .grid(rect: plan.headRect, columns: 12, rows: 12),
+            deformations: [
+                .rotate(parameter: .angleZ, pivot: SIMD2(0.5, 0.98), degreesPerUnit: 1.0),
+                // Lateral/vertical shift accompanies the fake 3D turn so the
+                // whole head participates, not just the interior features.
+                .translate(parameter: .angleX, gainX: 0.0032, gainY: 0),
+                .translate(parameter: .angleY, gainX: 0, gainY: -0.0028),
+                .perspectiveShift(parameterX: .angleX, parameterY: .angleY, strength: 0.06),
+                // Head-pat: squash down onto the neck, spread slightly.
+                .scale(parameter: .touchSquash, pivot: SIMD2(0.5, 1.0), gainX: 0.05, gainY: -0.09),
+                // The fringe sways as a warp region inside the head layer —
+                // no cut, no seam (see PartKind.hairFront).
+                .regionSway(
+                    parameter: .hairFrontSway,
+                    region: region(0.05, 0.02, 0.9, 0.55),
+                    axis: .horizontal, profile: .bell, gain: 0.012
+                ),
+            ]
+        )
+
+        func eyePart(id: String, kind: PartKind, rect: CGRect, openParameter: ParameterID, z: Int) -> AvatarPart {
+            AvatarPart(
+                id: id,
+                kind: kind,
+                parentID: "head",
+                rect: rect,
+                pivot: SIMD2(0.5, 0.5),
+                zOrder: z,
+                mesh: .grid(rect: rect, columns: 4, rows: 4),
+                deformations: [
+                    // openness 1 -> rest, 0 -> collapsed to a near-line.
+                    .scale(parameter: openParameter, pivot: SIMD2(0.5, 0.55), gainX: 0.06, gainY: 0.92),
+                    .translate(parameter: .eyeBallX, gainX: 0.045, gainY: 0),
+                    .translate(parameter: .eyeBallY, gainX: 0, gainY: -0.035),
+                ]
+            )
+        }
+
+        let mouth = AvatarPart(
+            id: "mouth",
+            kind: .mouth,
+            parentID: "head",
+            rect: plan.mouthRect,
+            pivot: SIMD2(0.5, 0.3),
+            zOrder: 20,
+            mesh: .grid(rect: plan.mouthRect, columns: 4, rows: 4),
+            deformations: [
+                // Opening stretches the mouth downward from its upper lip and
+                // narrows it a little, like a spoken "あ".
+                .scale(parameter: .mouthOpen, pivot: SIMD2(0.5, 0.25), gainX: -0.10, gainY: 0.9),
+                .translate(parameter: .mouthOpen, gainX: 0, gainY: 0.03),
+                // Form: +1 wide and flat ("い"), -1 narrow and tall ("お").
+                .scale(parameter: .mouthForm, pivot: SIMD2(0.5, 0.5), gainX: 0.18, gainY: -0.10),
+            ]
+        )
+
+        let physics = PhysicsRig(channels: [
+            SwayChannel(output: .hairFrontSway, frequency: 1.7, dampingRatio: 0.25, headDrive: 0.9, breeze: 0.25),
+            SwayChannel(output: .hairBackSway, frequency: 1.0, dampingRatio: 0.30, headDrive: 1.2, breeze: 0.35),
+        ])
+
+        return AvatarRig(
+            imageWidth: plan.imageWidth,
+            imageHeight: plan.imageHeight,
+            parts: [
+                body,
+                head,
+                mouth,
+                eyePart(id: "eyeLeft", kind: .eyeLeft, rect: plan.eyeLeftRect, openParameter: .eyeLeftOpen, z: 30),
+                eyePart(id: "eyeRight", kind: .eyeRight, rect: plan.eyeRightRect, openParameter: .eyeRightOpen, z: 31),
+            ],
+            parameters: StandardParameters.all,
+            physics: physics
+        )
+    }
+}

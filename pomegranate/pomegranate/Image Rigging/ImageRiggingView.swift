@@ -1,4 +1,5 @@
 import AppKit
+import Arils
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -17,6 +18,9 @@ struct ImageRiggingView: View {
     @State private var isImageAreaActive = false
     @State private var isRigApplied = false
     @State private var statusText = "Import an illustration to create a starter rig."
+    @State private var arilsEngine: CharacterEngine?
+    @State private var isArilsPreviewOn = false
+    @State private var isArilsRigging = false
 
     var body: some View {
         HStack(spacing: 18) {
@@ -43,7 +47,12 @@ struct ImageRiggingView: View {
     private var editorPanel: some View {
         VStack(spacing: 12) {
             ZStack {
-                if let image, let document {
+                if isArilsPreviewOn, let arilsEngine {
+                    // Arils runs its own display loop; the classic preview
+                    // stack (image + overlay + renderer) is fully replaced.
+                    AvatarView(engine: arilsEngine)
+                        .padding(16)
+                } else if let image, let document {
                     ZStack {
                         Image(nsImage: image)
                             .resizable()
@@ -123,6 +132,21 @@ struct ImageRiggingView: View {
                     Label(isRigApplied ? "Edit Ranges" : "Apply Rig", systemImage: isRigApplied ? "slider.horizontal.3" : "play.fill")
                 }
                 .disabled(document == nil)
+
+                Button {
+                    toggleArilsPreview()
+                } label: {
+                    if isArilsRigging {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Label("Arils", systemImage: isArilsPreviewOn ? "wand.and.stars.inverse" : "wand.and.stars")
+                    }
+                }
+                .disabled(image == nil || isArilsRigging)
+                .help(isArilsPreviewOn
+                    ? "Back to the classic rig preview"
+                    : "Auto-rig with the Arils engine and preview (hover: gaze, drag the head: pet)")
 
                 Button {
                     isVoiceSelectionPresented = true
@@ -363,7 +387,40 @@ struct ImageRiggingView: View {
         document = RigDocument.starter(imageName: imageName, imageSize: importedImage.size)
         selectedPartID = document?.parts.first(where: { $0.kind == .head })?.id
         isRigApplied = false
+        // A new image invalidates any previously built Arils rig.
+        arilsEngine = nil
+        isArilsPreviewOn = false
         statusText = "Starter rig created."
+    }
+
+    private func toggleArilsPreview() {
+        if isArilsPreviewOn {
+            isArilsPreviewOn = false
+            statusText = "Back to the classic rig preview."
+            return
+        }
+        if arilsEngine != nil {
+            isArilsPreviewOn = true
+            statusText = "Arils preview. Save Pet keeps this engine."
+            return
+        }
+        guard let image,
+              let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            statusText = "Import an image before building an Arils rig."
+            return
+        }
+        isArilsRigging = true
+        statusText = "Arils auto-rigging…"
+        Task { @MainActor in
+            defer { isArilsRigging = false }
+            do {
+                arilsEngine = try await CharacterEngine.make(image: cgImage)
+                isArilsPreviewOn = true
+                statusText = "Arils preview. Save Pet keeps this engine."
+            } catch {
+                statusText = "Arils rigging failed: \(error)"
+            }
+        }
     }
 
     private func importRig(_ result: Result<URL, Error>) {
@@ -410,9 +467,15 @@ struct ImageRiggingView: View {
         }
 
         do {
-            try PetCharacterStore.save(image: image, document: document)
+            // If an Arils rig was built for this image, the pet ships with it
+            // and renders through the Arils engine; otherwise the classic
+            // RiggedCharacterRenderer path is saved unchanged.
+            let arilsArchiveData = try arilsEngine?.archiveData()
+            try PetCharacterStore.save(image: image, document: document, arilsArchiveData: arilsArchiveData)
             isRigApplied = true
-            statusText = "Pet saved. Double-click a screen edge to call it."
+            statusText = arilsArchiveData != nil
+                ? "Pet saved with the Arils engine. Double-click a screen edge to call it."
+                : "Pet saved. Double-click a screen edge to call it."
             PomegranatePetController.shared.showPet()
         } catch {
             statusText = "Pet save failed: \(error.localizedDescription)"

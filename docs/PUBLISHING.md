@@ -1,4 +1,4 @@
-# Publishing Pomegranate Beta v0.1.0
+# Publishing Pomegranate Beta v0.2.0
 
 This checklist is for the first public GitHub release.
 
@@ -44,7 +44,7 @@ Review `git status` carefully. Files that should not be staged include:
 Then commit:
 
 ```sh
-git commit -m "Release Pomegranate beta v0.1.0"
+git commit -m "Release Pomegranate beta v0.2.0"
 ```
 
 ## 4. GitHub Repository
@@ -70,8 +70,8 @@ git push -u origin main
 
 After pushing, create a GitHub release:
 
-- Tag: `v0.1.0-beta`
-- Title: `Pomegranate Beta v0.1.0`
+- Tag: `v0.2.0-beta`
+- Title: `Pomegranate Beta v0.2.0`
 - Notes: mention that this is a macOS SwiftUI prototype, not a stable product.
 - Attach binaries only if you have intentionally built, signed, and checked them.
 

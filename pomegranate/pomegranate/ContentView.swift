@@ -10,6 +10,7 @@ struct ContentView: View {
     @State private var experienceMode: ExperienceMode = .prototype
     @State private var isDebugPanelVisible = false
     @State private var stageAccent: Color = PomegranateBrand.accent
+    @State private var ambientLightPosition: CGPoint?
     @AppStorage("Pomegranate.AppearanceMode")
     private var appearance: AppearanceMode = .system
     @Environment(\.colorScheme) private var colorScheme
@@ -61,6 +62,14 @@ struct ContentView: View {
             minHeight: fixedWindowHeight ?? 700,
             maxHeight: fixedWindowHeight ?? .infinity
         )
+        .onContinuousHover(coordinateSpace: .local) { phase in
+            switch phase {
+            case .active(let location):
+                ambientLightPosition = location
+            case .ended:
+                ambientLightPosition = nil
+            }
+        }
         .foregroundStyle(palette.primaryText)
         .background(background(palette))
         .overlay(alignment: .topTrailing) {
@@ -186,7 +195,11 @@ struct ContentView: View {
     }
 
     private func background(_ palette: PomegranatePalette) -> some View {
-        PomegranateAmbientBackground(accent: stageAccent, isDark: resolvedIsDark)
+        PomegranateAmbientBackground(
+            accent: stageAccent,
+            isDark: resolvedIsDark,
+            lightPosition: ambientLightPosition
+        )
     }
 }
 

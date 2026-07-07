@@ -1,0 +1,23 @@
+import Foundation
+
+/// Caller-supplied context that lets `CherryConnection` fold in the small amount of
+/// renderer/UI-side state (touch, speaking, listening) that used to live as ad-hoc sine-wave
+/// overlays in `PetFloatingView.petParameters(at:touched:)`. Keeping this a plain, all-default
+/// struct means every existing call site that does not pass a context (`ContentView`'s preview
+/// usage via `parameters(from:at:)` / `parameters(from:trilobite:at:)`) keeps producing exactly
+/// the same output as before this type existed.
+struct MotionContext {
+    var touched: Bool = false
+    var isSpeaking: Bool = false
+    var isListening: Bool = false
+    /// Real playback energy (0...1) for the mouth flap while `isSpeaking` (phase E), sourced from
+    /// `PetSpeechOutput.playbackEnergy`. `nil` means "no live energy signal available" (nothing is
+    /// playing yet, or the active TTS path can't report one) — `CherryConnection` falls back to
+    /// the legacy sine-wave mouth flap whenever this is `nil`, so passing it is purely additive
+    /// and never required for existing behavior.
+    var speechEnergy: Double? = nil
+
+    /// The context matching the previous, context-free `CherryConnection` behavior. Used as the
+    /// default for every overload that does not take an explicit context.
+    static let preview = MotionContext()
+}

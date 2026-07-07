@@ -366,8 +366,8 @@ private struct VoiceSettingsPane: View {
     var body: some View {
         Form {
             Section {
-                Picker("English voice", selection: $neuralSpeechSettings.englishEngine) {
-                    ForEach(EnglishSpeechEngine.allCases) { engine in
+                Picker("Neural voice", selection: $neuralSpeechSettings.voiceEngine) {
+                    ForEach(NeuralVoiceEngine.allCases) { engine in
                         Text(engine.label).tag(engine)
                     }
                 }
@@ -384,7 +384,7 @@ private struct VoiceSettingsPane: View {
                         .foregroundStyle(.orange)
                 }
             } footer: {
-                Text(neuralSpeechSettings.englishEngine.detail)
+                Text(neuralSpeechSettings.voiceEngine.detail)
             }
         }
         .formStyle(.grouped)

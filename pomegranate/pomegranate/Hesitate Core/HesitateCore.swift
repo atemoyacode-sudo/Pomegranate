@@ -3,6 +3,7 @@ import Observation
 
 struct HesitateSnapshot {
     var state: MotionState
+    var previousState: MotionState
     var confidence: Double
     var awkwardness: Double
     var speechEnergy: Double
@@ -16,6 +17,7 @@ final class HesitateCore {
     init(initialState: MotionState = .idle) {
         snapshot = HesitateSnapshot(
             state: initialState,
+            previousState: initialState,
             confidence: 0.58,
             awkwardness: 0.34,
             speechEnergy: 0.10,
@@ -24,8 +26,16 @@ final class HesitateCore {
     }
 
     func request(_ state: MotionState) {
+        // Requesting the same state again is not a transition: keep the existing
+        // `previousState`/`requestedAt` so an already-settled pose does not
+        // re-trigger the cross-fade (and the hesitant lag delay) from scratch.
+        guard state != snapshot.state else {
+            return
+        }
+
         snapshot = HesitateSnapshot(
             state: state,
+            previousState: snapshot.state,
             confidence: confidence(for: state),
             awkwardness: awkwardness(for: state),
             speechEnergy: speechEnergy(for: state),

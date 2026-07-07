@@ -1,4 +1,5 @@
 import Foundation
+import NaturalLanguage
 import Observation
 import os
 
@@ -335,7 +336,13 @@ enum PetVoiceSelectionStore {
     }
 }
 
-enum EnglishSpeechEngine: String, CaseIterable, Identifiable {
+/// The neural voice engine choice. This is a global, language-independent switch: `.qwen` routes
+/// every language (including Japanese) through the multilingual Qwen3-TTS model, while `.system`
+/// routes every language through the macOS `AVSpeechSynthesizer`. Irodori-TTS is Japanese-only and
+/// is intentionally never selected by this switch (see `NeuralSpeechClient.modelName(engine:)`);
+/// its model constant and `PetVoiceProfile.instruction(for:)` are kept so the routing can be
+/// reintroduced later without re-deriving them.
+enum NeuralVoiceEngine: String, CaseIterable, Identifiable {
     case system
     case qwen
 
@@ -353,22 +360,23 @@ enum EnglishSpeechEngine: String, CaseIterable, Identifiable {
     var detail: String {
         switch self {
         case .system:
-            "Fast. Japanese uses Irodori; English uses the macOS system voice."
+            "Fast. Uses the macOS system voice for every language."
         case .qwen:
-            "More natural English, but slower and without detailed style control. Japanese uses Irodori."
+            "More natural and multilingual, but slower and without detailed style control."
         }
     }
 }
 
-enum EnglishSpeechEngineStore {
+enum NeuralVoiceEngineStore {
+    // Preserves the pre-rename UserDefaults key so existing users keep their saved preference.
     private static let key = "Pomegranate.Voice.EnglishEngine"
 
-    static var selected: EnglishSpeechEngine {
+    static var selected: NeuralVoiceEngine {
         get {
             guard let rawValue = UserDefaults.standard.string(forKey: key) else {
                 return .system
             }
-            return EnglishSpeechEngine(rawValue: rawValue) ?? .system
+            return NeuralVoiceEngine(rawValue: rawValue) ?? .system
         }
         set {
             UserDefaults.standard.set(newValue.rawValue, forKey: key)
@@ -379,10 +387,10 @@ enum EnglishSpeechEngineStore {
 @MainActor
 @Observable
 final class NeuralSpeechSettings {
-    var englishEngine: EnglishSpeechEngine {
+    var voiceEngine: NeuralVoiceEngine {
         didSet {
-            EnglishSpeechEngineStore.selected = englishEngine
-            if englishEngine == .qwen {
+            NeuralVoiceEngineStore.selected = voiceEngine
+            if voiceEngine == .qwen {
                 preloadQwen()
             }
         }
@@ -391,14 +399,14 @@ final class NeuralSpeechSettings {
     private(set) var preparationError: String?
 
     init() {
-        englishEngine = EnglishSpeechEngineStore.selected
-        if englishEngine == .qwen {
+        voiceEngine = NeuralVoiceEngineStore.selected
+        if voiceEngine == .qwen {
             preloadQwen()
         }
     }
 
     func refresh() {
-        englishEngine = EnglishSpeechEngineStore.selected
+        voiceEngine = NeuralVoiceEngineStore.selected
     }
 
     private func preloadQwen() {
@@ -461,10 +469,11 @@ struct NeuralSpeechClient {
     func audio(
         for text: String,
         profile: PetVoiceProfile,
-        speech: OllamaSpeechMetadata
+        speech: OllamaSpeechMetadata,
+        languageCode: String
     ) async throws -> Data {
-        let englishEngine = EnglishSpeechEngineStore.selected
-        guard let model = Self.modelName(for: text, englishEngine: englishEngine) else {
+        let engine = NeuralVoiceEngineStore.selected
+        guard let model = Self.modelName(engine: engine) else {
             throw NeuralSpeechError.unsupportedLanguage
         }
         let startedAt = Date()
@@ -475,7 +484,11 @@ struct NeuralSpeechClient {
             )
             throw NeuralSpeechError.modelNotReady
         }
-        let instruction = Self.containsJapanese(text)
+        // The instruction style follows the model being used, not the text's language: Irodori is
+        // Japanese-only and always uses the Japanese-language instruction, while Qwen is
+        // multilingual and always uses the English-language instruction regardless of what
+        // language it is speaking.
+        let instruction = model == Self.irodoriModel
             ? profile.instruction(for: speech)
             : profile.qwenInstruction(for: speech)
 
@@ -485,7 +498,7 @@ struct NeuralSpeechClient {
             instruct: instruction,
             voice: profile.speaker,
             speed: min(max(speech.speakingRate * profile.speakingRateMultiplier, 0.7), 1.35),
-            langCode: languageCode(for: text),
+            langCode: languageCode,
             responseFormat: "wav",
             stream: false
         )
@@ -543,9 +556,14 @@ struct NeuralSpeechClient {
     /// begins), so the neural TTS model is already loaded by the time the first reply is ready
     /// to speak. Safe to call even if the local TTS server isn't running: the request simply
     /// fails silently and the existing `AVSpeechSynthesizer` fallback in `PetSpeechOutput` is
-    /// unaffected either way.
+    /// unaffected either way. Warms up whichever model the current engine selection would
+    /// actually route to (Qwen, since Irodori is no longer selected by default); no-ops when
+    /// `.system` is selected, since there is no neural model to warm up in that case.
     func warmUp() {
-        preload(model: Self.irodoriModel)
+        guard let model = Self.modelName(engine: NeuralVoiceEngineStore.selected) else {
+            return
+        }
+        preload(model: model)
     }
 
     private func preload(model: String) {
@@ -580,24 +598,91 @@ struct NeuralSpeechClient {
         }
     }
 
-    static func modelName(
-        for text: String,
-        englishEngine: EnglishSpeechEngine
-    ) -> String? {
-        if containsJapanese(text) {
-            return irodoriModel
+    /// Routes every language to a single model chosen by the user's global engine preference:
+    /// `.qwen` speaks all text (Japanese included) with the multilingual Qwen model, `.system`
+    /// returns `nil` so the caller falls back to `AVSpeechSynthesizer` for all text. Irodori-TTS
+    /// (Japanese-only) is intentionally never selected here; the model constant and its
+    /// Japanese-language `instruction(for:)` are kept for a possible future per-language routing
+    /// option, but the default routing no longer picks it automatically.
+    static func modelName(engine: NeuralVoiceEngine) -> String? {
+        engine == .qwen ? qwenEnglishModel : nil
+    }
+
+    /// Maps to the `lang_code` value sent to the local Qwen TTS server. Only languages with a
+    /// well-established name in mlx-audio's Qwen3-TTS documentation are returned explicitly;
+    /// everything else (including cases where `NLLanguageRecognizer` is unsure) returns "auto" so
+    /// the server/model's own language auto-detection (`lang_code=payload.get("lang_code",
+    /// "auto")` in `scripts/neural_tts_server.py`) takes over instead of risking an incorrect
+    /// hint. This package isn't installed in this environment, so its accepted vocabulary for
+    /// languages beyond Japanese/English can't be verified here — being conservative is safer
+    /// than guessing a string the model doesn't recognize.
+    static func languageCode(for text: String) -> String {
+        languageCode(for: dominantLanguage(for: text))
+    }
+
+    static func languageCode(for language: NLLanguage?) -> String {
+        guard let language else {
+            return "auto"
         }
-        return englishEngine == .qwen ? qwenEnglishModel : nil
+
+        switch language {
+        case .japanese:
+            return "Japanese"
+        case .english:
+            return "English"
+        case .simplifiedChinese, .traditionalChinese:
+            return "Chinese"
+        case .korean:
+            return "Korean"
+        case .french:
+            return "French"
+        case .german:
+            return "German"
+        case .spanish:
+            return "Spanish"
+        default:
+            return "auto"
+        }
     }
 
-    private func languageCode(for text: String) -> String {
-        Self.containsJapanese(text) ? "Japanese" : "English"
+    /// Shared high-confidence language detection used by both Qwen's `lang_code` hint and the
+    /// `AVSpeechSynthesizer` locale. A top hypothesis is accepted only above a confidence floor.
+    /// Han-only text needs a higher confidence to be treated as Chinese because short Japanese
+    /// phrases such as "承知。準備完了。" otherwise skew strongly toward `zh-Hant`.
+    static func dominantLanguage(for text: String) -> NLLanguage? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return nil
+        }
+
+        let recognizer = NLLanguageRecognizer()
+        recognizer.processString(trimmed)
+        guard let hypothesis = recognizer.languageHypotheses(withMaximum: 3)
+            .max(by: { $0.value < $1.value }) else {
+            return nil
+        }
+
+        let isChinese = hypothesis.key == .simplifiedChinese
+            || hypothesis.key == .traditionalChinese
+        let isAmbiguousHanText = isChinese
+            && containsHanCharacters(trimmed)
+            && !containsKanaCharacters(trimmed)
+        let minimumConfidence = isAmbiguousHanText ? 0.95 : 0.60
+        guard hypothesis.value >= minimumConfidence else {
+            return nil
+        }
+        return hypothesis.key
     }
 
-    private static func containsJapanese(_ text: String) -> Bool {
+    static func containsHanCharacters(_ text: String) -> Bool {
+        text.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
+    }
+
+    private static func containsKanaCharacters(_ text: String) -> Bool {
         text.unicodeScalars.contains { scalar in
             (0x3040...0x30FF).contains(scalar.value)
-                || (0x4E00...0x9FFF).contains(scalar.value)
+                || (0x31F0...0x31FF).contains(scalar.value)
+                || (0xFF66...0xFF9D).contains(scalar.value)
         }
     }
 }
@@ -618,7 +703,7 @@ enum NeuralSpeechError: LocalizedError {
         case .modelNotReady:
             "The local neural voice model is still preparing."
         case .unsupportedLanguage:
-            "Irodori-TTS currently supports Japanese speech only."
+            "No neural voice model is selected; the macOS system voice will be used instead."
         }
     }
 }

@@ -1,4 +1,4 @@
-# Pomegranate Beta v0.1.0
+# Pomegranate Beta v0.2.0
 
 Pomegranate is a SwiftUI macOS prototype for an "awkward motion AI" companion: a small character that feels hesitant, alive, and responsive to simple state, voice, camera, and pet-window interactions.
 
@@ -73,7 +73,7 @@ Pomegranate cannot:
 * explain every strange movement.
 * guarantee that every strange movement is intentional.
 
-At least not in beta v0.1.0.
+At least not in beta v0.2.0.
 
 ## Bug Reports
 

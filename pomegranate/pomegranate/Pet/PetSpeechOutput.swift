@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import NaturalLanguage
 import Observation
 import os
 
@@ -225,6 +226,106 @@ enum PetSpeechSegmenter {
     }
 }
 
+/// Pure dB-to-0..1 normalization + asymmetric attack/release smoothing for the mouth-open energy
+/// signal driving the real-audio-driven mouth flap (phase E). Kept independent of
+/// `AVAudioPlayer`/`AVSpeechSynthesizer` so it is trivially unit-testable: feed it a sequence of
+/// raw levels (dB or an already-linear 0..1 pseudo-level) and it returns a smoothed 0..1 value.
+///
+/// Attack is fast (the mouth should open quickly once sound starts) and release is slower (the
+/// mouth should ease closed rather than snapping shut between syllables), matching how a real
+/// audio envelope follower is typically tuned.
+struct SpeechEnergyEnvelope: Equatable {
+    private(set) var value: Double = 0
+
+    /// How quickly `value` approaches a *larger* raw level, per second of `deltaTime` (as a
+    /// fraction closed per second, exponential approach). Higher = snappier attack.
+    var attackRate: Double = 18.0
+    /// How quickly `value` approaches a *smaller* raw level. Lower than `attackRate` so the mouth
+    /// doesn't slam shut between syllables.
+    var releaseRate: Double = 6.0
+
+    /// Converts a raw average power reading in dBFS (as returned by
+    /// `AVAudioPlayer.averagePower(forChannel:)`, typically in roughly -160...0) into a 0...1
+    /// linear-ish level. Values at or below `silenceFloor` map to 0; values at or above 0 dB map
+    /// to 1. This is a simple linear remap in dB space (not perceptual loudness), which is
+    /// sufficient for driving a mouth-flap amplitude rather than anything audio-accurate.
+    static func normalizedLevel(fromDecibels decibels: Float, silenceFloor: Float = -50) -> Double {
+        guard decibels.isFinite else {
+            return 0
+        }
+        let clampedFloor = min(silenceFloor, -1)
+        let clamped = max(clampedFloor, min(0, decibels))
+        return Double((clamped - clampedFloor) / -clampedFloor)
+    }
+
+    /// Advances the envelope toward `rawLevel` (expected already in 0...1) by `deltaTime` seconds,
+    /// using the faster `attackRate` when `rawLevel` is above the current value and the slower
+    /// `releaseRate` when it is below. Returns the updated envelope (value semantics, so callers
+    /// keep the returned copy for the next step) — this makes the function a pure step, safe to
+    /// unit test without any audio session.
+    func stepping(toward rawLevel: Double, deltaTime: TimeInterval) -> SpeechEnergyEnvelope {
+        let target = max(0, min(1, rawLevel))
+        let rate = target >= value ? attackRate : releaseRate
+        // Exponential approach: value moves a fraction of the remaining distance each step,
+        // scaled by elapsed time so the result is frame-rate independent.
+        let clampedDeltaTime = max(0, deltaTime)
+        let alpha = 1 - exp(-rate * clampedDeltaTime)
+        var next = self
+        next.value = value + (target - value) * alpha
+        return next
+    }
+}
+
+/// Maps a smoothed speech energy level (0...1, from `SpeechEnergyEnvelope`) to a `mouthOpen`
+/// value. Deliberately a free pure function (not a method on `CherryConnection`) so both
+/// `CherryConnection.applyContextOverlay` and tests can use it without needing a `CherryConnection`
+/// instance. Monotonic in `energy` and stays near-closed for low energy, opening smoothly as
+/// energy rises — tuned so quiet speech still shows a little mouth movement but silence closes it.
+enum SpeechEnergyMouthMapping {
+    /// mouthOpen value when `energy == 0` (a relaxed, nearly-closed mouth rather than a hard 0,
+    /// matching the idle/thinking resting mouthOpen baselines elsewhere in `CherryConnection`).
+    static let closedFloor = 0.06
+    /// mouthOpen value approached as `energy` -> 1.
+    static let openCeiling = 0.82
+    /// Curve shape: energy is raised to this power before the linear remap, so small energies
+    /// open the mouth a little (not none) while still keeping quiet ambient noise mostly closed.
+    static let curveExponent = 0.72
+
+    static func mouthOpen(forEnergy energy: Double) -> Double {
+        let clamped = max(0, min(1, energy))
+        let curved = pow(clamped, curveExponent)
+        return closedFloor + (openCeiling - closedFloor) * curved
+    }
+}
+
+struct PetSpeechLanguageContext {
+    private(set) var detectedLanguage: NLLanguage?
+    private(set) var systemVoiceLanguage = "en-US"
+    private var sample = ""
+
+    var neuralLanguageCode: String {
+        NeuralSpeechClient.languageCode(for: detectedLanguage)
+    }
+
+    mutating func reset() {
+        self = PetSpeechLanguageContext()
+    }
+
+    mutating func observe(_ text: String) {
+        guard detectedLanguage == nil else {
+            return
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return
+        }
+
+        sample += sample.isEmpty ? trimmed : " \(trimmed)"
+        detectedLanguage = NeuralSpeechClient.dominantLanguage(for: sample)
+        systemVoiceLanguage = PetSpeechOutput.voiceLanguage(for: sample)
+    }
+}
+
 @MainActor
 @Observable
 final class PetSpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
@@ -245,6 +346,85 @@ final class PetSpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
     private var prefetchedAudio: (index: Int, task: Task<Data, Error>)?
     private var speechMetadata = OllamaSpeechMetadata.fallback
     private var shouldUseNeuralVoice = true
+    private var languageContext = PetSpeechLanguageContext()
+
+    // MARK: - Phase E: real-audio-driven playback energy
+
+    /// Smoothed 0...1 envelope for whichever playback path is currently active. Read every frame
+    /// by `playbackEnergy` (which also drives metering) rather than pushed on a timer, so it stays
+    /// cheap when nothing is reading it (e.g. the pet window is occluded).
+    /// `@ObservationIgnored`: the `playbackEnergy` getter advances these while it is being read
+    /// from a SwiftUI view body (the pet's `TimelineView` samples it every frame). If Observation
+    /// tracked them, that read-plus-mutate would invalidate the very view evaluation reading it —
+    /// an "Observable mutated during view update" feedback loop. They are pull-driven sampling
+    /// state, not UI state, so nothing needs to observe them.
+    @ObservationIgnored private var speechEnergyEnvelope = SpeechEnergyEnvelope()
+    @ObservationIgnored private var lastEnergySampleAt: Date?
+    /// Deterministic pseudo-energy driver for the `AVSpeechSynthesizer` fallback path, built from
+    /// `willSpeakRangeOfSpeechString` word-boundary events (no metering API exists for system
+    /// speech). `nil` whenever system voice is not actively speaking a range.
+    @ObservationIgnored private var systemVoiceEnergyPulse: (startedAt: Date, duration: TimeInterval)?
+
+    /// Real playback energy for the mouth-flap (phase E), normalized to 0...1 and smoothed with
+    /// asymmetric attack/release via `SpeechEnergyEnvelope`. `nil` when nothing is currently
+    /// playing (silence) so callers can fall back to the legacy sine-wave flap; this is
+    /// intentionally distinct from returning `0`, which would mean "playing but silent right now".
+    /// Safe to read every frame from a `TimelineView`: `AVAudioPlayer.updateMeters()` is cheap and
+    /// this method is the only place that calls it, so repeated reads in the same frame are fine.
+    var playbackEnergy: Double? {
+        let now = Date()
+        let deltaTime = lastEnergySampleAt.map { now.timeIntervalSince($0) } ?? (1.0 / 30.0)
+        lastEnergySampleAt = now
+
+        guard isSpeaking else {
+            speechEnergyEnvelope = SpeechEnergyEnvelope()
+            return nil
+        }
+
+        let rawLevel = currentRawPlaybackLevel(at: now)
+        guard let rawLevel else {
+            return nil
+        }
+
+        speechEnergyEnvelope = speechEnergyEnvelope.stepping(toward: rawLevel, deltaTime: deltaTime)
+        return speechEnergyEnvelope.value
+    }
+
+    /// Raw (unsmoothed) 0...1 level for whichever playback path is active right now, or `nil` if
+    /// there is no usable signal (e.g. system voice with no active word-boundary pulse yet).
+    private func currentRawPlaybackLevel(at date: Date) -> Double? {
+        if let audioPlayer {
+            audioPlayer.isMeteringEnabled = true
+            audioPlayer.updateMeters()
+            let decibels = audioPlayer.averagePower(forChannel: 0)
+            return SpeechEnergyEnvelope.normalizedLevel(fromDecibels: decibels)
+        }
+
+        guard let systemVoiceEnergyPulse else {
+            return nil
+        }
+        return Self.systemVoicePseudoEnergy(
+            elapsed: date.timeIntervalSince(systemVoiceEnergyPulse.startedAt),
+            pulseDuration: systemVoiceEnergyPulse.duration
+        )
+    }
+
+    /// Deterministic decaying pulse used as a stand-in "energy" for each word boundary reported by
+    /// `AVSpeechSynthesizer`'s `willSpeakRangeOfSpeechString` delegate callback (there is no
+    /// metering API for system speech). Peaks just after the word starts and decays back toward a
+    /// low idle level over `pulseDuration`, so consecutive word-boundary events read as a wobbling
+    /// envelope rather than a constant flat value.
+    static func systemVoicePseudoEnergy(elapsed: TimeInterval, pulseDuration: TimeInterval) -> Double {
+        guard pulseDuration > 0 else {
+            return 0
+        }
+        let progress = max(0, min(1, elapsed / pulseDuration))
+        // Fast rise then decay, similar in shape to a percussive envelope: peaks around 15% of the
+        // pulse then eases back down.
+        let rise = min(1, progress / 0.15)
+        let decay = 1 - max(0, (progress - 0.15) / 0.85)
+        return 0.35 + 0.65 * rise * decay
+    }
 
     /// True while a `beginStreaming(...)` turn is still receiving sentences (LLM generation not
     /// finished yet). While true, running out of buffered segments waits for more instead of
@@ -302,9 +482,11 @@ final class PetSpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
 
         self.completion = completion
         speechMetadata = speech
+        languageContext.reset()
+        languageContext.observe(text)
         currentSegmentIndex = 0
         isSpeaking = true
-        shouldUseNeuralVoice = true
+        shouldUseNeuralVoice = Self.shouldAttemptNeuralVoice(engine: NeuralVoiceEngineStore.selected)
         isStreamingReply = false
         isStreamFinished = true
         hasReportedPlaybackStarted = false
@@ -324,11 +506,12 @@ final class PetSpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         stop()
         self.completion = completion
         speechMetadata = speech
+        languageContext.reset()
         currentSegmentIndex = 0
         segments = []
         isStreamingReply = true
         isStreamFinished = false
-        shouldUseNeuralVoice = true
+        shouldUseNeuralVoice = Self.shouldAttemptNeuralVoice(engine: NeuralVoiceEngineStore.selected)
         hasReportedPlaybackStarted = false
         hasReportedFirstAudioReceived = false
     }
@@ -345,6 +528,7 @@ final class PetSpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         }
 
         let wasEmpty = segments.isEmpty
+        languageContext.observe(sentence)
         let newSegments = PetSpeechSegmenter.spokenReplySegments(
             from: sentence,
             isFirstSpokenText: wasEmpty
@@ -405,6 +589,10 @@ final class PetSpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         isUsingNeuralVoice = false
         segments = []
         currentSegmentIndex = 0
+        languageContext.reset()
+        systemVoiceEnergyPulse = nil
+        speechEnergyEnvelope = SpeechEnergyEnvelope()
+        lastEnergySampleAt = nil
 
         if synthesizer.isSpeaking || synthesizer.isPaused {
             synthesizer.stopSpeaking(at: .immediate)
@@ -457,6 +645,29 @@ final class PetSpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         }
     }
 
+    /// System-voice fallback path for phase E: `AVSpeechSynthesizer` exposes no audio metering
+    /// API, so each word-boundary event starts a short deterministic decaying pulse
+    /// (`systemVoicePseudoEnergy`) that `currentRawPlaybackLevel(at:)` reads while it's live. This
+    /// keeps the mouth wobbling roughly in time with word boundaries instead of holding a static
+    /// shape or falling back to a silent mouth for the entire system-voice segment.
+    nonisolated func speechSynthesizer(
+        _ synthesizer: AVSpeechSynthesizer,
+        willSpeakRangeOfSpeechString characterRange: NSRange,
+        utterance: AVSpeechUtterance
+    ) {
+        let utteranceID = ObjectIdentifier(utterance)
+        let wordLength = max(1, characterRange.length)
+        Task { @MainActor [weak self] in
+            guard let self, utteranceID == activeUtteranceID else {
+                return
+            }
+            // Longer words get a slightly longer pulse so the envelope roughly tracks how long
+            // that word takes to speak, without needing real timing information.
+            let pulseDuration = min(0.6, 0.16 + Double(wordLength) * 0.02)
+            systemVoiceEnergyPulse = (startedAt: Date(), duration: pulseDuration)
+        }
+    }
+
     private func speakCurrentSegment() {
         guard segments.indices.contains(currentSegmentIndex) else {
             finishAllSegments()
@@ -485,7 +696,8 @@ final class PetSpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
                     audioData = try await neuralClient.audio(
                         for: segment,
                         profile: voiceProfile,
-                        speech: speechMetadata
+                        speech: speechMetadata,
+                        languageCode: languageContext.neuralLanguageCode
                     )
                 }
                 try Task.checkCancellation()
@@ -495,8 +707,10 @@ final class PetSpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
                 reportFirstAudioReceivedIfNeeded()
                 let player = try AVAudioPlayer(data: audioData)
                 player.delegate = self
+                player.isMeteringEnabled = true
                 audioPlayer = player
                 isUsingNeuralVoice = true
+                systemVoiceEnergyPulse = nil
                 player.prepareToPlay()
                 guard player.play() else {
                     throw NeuralSpeechError.invalidResponse
@@ -523,8 +737,10 @@ final class PetSpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
 
     private func speakWithSystemVoice(_ segment: String) {
         reportFirstAudioReceivedIfNeeded()
+        audioPlayer = nil
+        systemVoiceEnergyPulse = nil
         let utterance = AVSpeechUtterance(string: segment)
-        utterance.voice = AVSpeechSynthesisVoice(language: voiceLanguage(for: segment))
+        utterance.voice = AVSpeechSynthesisVoice(language: languageContext.systemVoiceLanguage)
         utterance.rate = systemRate
         utterance.pitchMultiplier = systemPitch
         utterance.volume = 0.92
@@ -613,6 +829,9 @@ final class PetSpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         isUsingNeuralVoice = false
         isStreamingReply = false
         isStreamFinished = true
+        systemVoiceEnergyPulse = nil
+        speechEnergyEnvelope = SpeechEnergyEnvelope()
+        lastEnergySampleAt = nil
         let completion = completion
         self.completion = nil
         completion?()
@@ -633,6 +852,9 @@ final class PetSpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         isStreamFinished = true
         segments = []
         currentSegmentIndex = 0
+        systemVoiceEnergyPulse = nil
+        speechEnergyEnvelope = SpeechEnergyEnvelope()
+        lastEnergySampleAt = nil
     }
 
     private var systemRate: Float {
@@ -657,7 +879,8 @@ final class PetSpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
                 try await client.audio(
                     for: nextSegment,
                     profile: profile,
-                    speech: speech
+                    speech: speech,
+                    languageCode: languageContext.neuralLanguageCode
                 )
             }
         )
@@ -680,12 +903,43 @@ final class PetSpeechOutput: NSObject, AVSpeechSynthesizerDelegate {
         return Float(min(max(1.03 + offset, 0.85), 1.25))
     }
 
-    private func voiceLanguage(for text: String) -> String {
-        let containsJapanese = text.unicodeScalars.contains { scalar in
-            (0x3040...0x30FF).contains(scalar.value)
-                || (0x4E00...0x9FFF).contains(scalar.value)
+    /// Picks the `AVSpeechSynthesisVoice` BCP-47 locale for system-voice fallback. Now that
+    /// `.system` can be selected for any language (not just English), this uses
+    /// `NLLanguageRecognizer` (shared with `NeuralSpeechClient.languageCode(for:)` via
+    /// `NeuralSpeechClient.dominantLanguage(for:)`) instead of a Japanese/English-only heuristic.
+    /// Ambiguous Han text keeps the legacy "ja-JP" fallback; other unavailable or unsupported
+    /// detections fall back to "en-US".
+    static func shouldAttemptNeuralVoice(engine: NeuralVoiceEngine) -> Bool {
+        NeuralSpeechClient.modelName(engine: engine) != nil
+    }
+
+    static func voiceLanguage(for text: String) -> String {
+        guard let language = NeuralSpeechClient.dominantLanguage(for: text) else {
+            // Preserve the old Japanese fallback for ambiguous Han-only fragments instead of
+            // selecting a Chinese voice from an untrusted short-text guess.
+            return NeuralSpeechClient.containsHanCharacters(text) ? "ja-JP" : "en-US"
         }
-        return containsJapanese ? "ja-JP" : "en-US"
+
+        switch language {
+        case .japanese:
+            return "ja-JP"
+        case .english:
+            return "en-US"
+        case .simplifiedChinese:
+            return "zh-CN"
+        case .traditionalChinese:
+            return "zh-TW"
+        case .korean:
+            return "ko-KR"
+        case .french:
+            return "fr-FR"
+        case .german:
+            return "de-DE"
+        case .spanish:
+            return "es-ES"
+        default:
+            return "en-US"
+        }
     }
 }
 

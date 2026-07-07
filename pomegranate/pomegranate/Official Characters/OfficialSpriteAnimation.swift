@@ -117,12 +117,21 @@ struct OfficialSpriteFrame: Equatable {
 }
 
 enum OfficialSpriteTimeline {
+    /// Picks which baked animation clip should play. This must key off `parameters.isSpeaking` —
+    /// a caller-confirmed "the character is actually producing speech right now" flag — rather
+    /// than `mouthOpen`'s magnitude. `CherryConnection.mouthOpen(time:energy:state:)` produces
+    /// ambient mouth chatter even while thinking/listening (resting speech energy of 0.34/0.72
+    /// respectively) that can exceed thresholds a real talk animation would use, which used to
+    /// make the `talk` clip fire while merely thinking or listening. The `talk` clip's frames
+    /// carry their own `y`/`rotation` offsets distinct from `idle`/`thinking`, so a spurious clip
+    /// switch was visible as the whole face (and therefore the mouth/eye overlays drawn against
+    /// it) jumping out of alignment whenever a state tag changed — the "ずれ" bug report.
     static func clip(for expression: OfficialCharacterExpression, parameters: MotionParameters) -> OfficialSpriteClip {
         if parameters.state == .surprised || expression == .surprised {
             return .surprised
         }
 
-        if (parameters.state == .listening && parameters.mouthOpen > 0.22) || parameters.mouthOpen > 0.36 {
+        if parameters.isSpeaking {
             return .talk
         }
 
@@ -179,16 +188,15 @@ enum OfficialSpriteTimeline {
         return progress * progress * (3 - 2 * progress)
     }
 
+    /// Blinking has a single source of truth now: `CherryConnection` computes the blink curve
+    /// once (deterministically, from time/awkwardness/transition state) and folds it into
+    /// `parameters.eyeOpen`. This function only translates that already-blinked `eyeOpen` value
+    /// into how far the sprite's blink clip should close — it no longer runs its own independent
+    /// periodic cycle, which used to fight with Cherry Connection's blink and any other
+    /// renderer-local blink cadence.
     static func blinkAmount(at time: TimeInterval, parameters: MotionParameters) -> Double {
-        let forcedBlink = max(0, min(1, (0.22 - parameters.eyeOpen) / 0.22))
-        let blinkPhase = time.truncatingRemainder(dividingBy: 4.6)
-        guard blinkPhase > 4.42 else {
-            return forcedBlink
-        }
-
-        let progress = (blinkPhase - 4.42) / (4.6 - 4.42)
-        let periodicBlink = sin(progress * .pi)
-        return max(forcedBlink, periodicBlink)
+        _ = time
+        return max(0, min(1, (0.22 - parameters.eyeOpen) / 0.22))
     }
 
     static func assetName(characterAssetName: String?, clip: OfficialSpriteClip, frameIndex: Int) -> String? {

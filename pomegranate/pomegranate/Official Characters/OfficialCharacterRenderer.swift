@@ -57,7 +57,8 @@ struct OfficialCharacterRenderer: View {
             mouthOpen: max(0.02, min(1.0, parameters.mouthOpen * profile.mouthRange + expressionMood.mouthOpen)),
             mouthSlant: parameters.mouthSlant + expressionMood.mouthSlant,
             browLift: parameters.browLift + expressionMood.browLift,
-            cheekWarmth: max(0, min(1, parameters.cheekWarmth + expressionMood.cheekWarmth))
+            cheekWarmth: max(0, min(1, parameters.cheekWarmth + expressionMood.cheekWarmth)),
+            isSpeaking: parameters.isSpeaking
         )
     }
 
