@@ -4,6 +4,10 @@ Pomegranate is a SwiftUI macOS prototype for an "awkward motion AI" companion: a
 
 This is an early beta/prototype, not a polished product. The project intentionally keeps the motion bridge readable: AI/core state flows through Cherry Connection before it reaches the renderers, and camera/microphone input stays inside trilobite Engine.
 
+## AI-Assisted Development
+
+Pomegranate is built with AI assistance. Code, documentation, design ideas, and release notes may be drafted, reviewed, or revised with AI tools, while final decisions, testing, and publishing remain the developer's responsibility.
+
 ## What Works
 
 - SwiftUI shape-only prototype character.
