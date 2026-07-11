@@ -2,6 +2,7 @@ import CoreGraphics
 import Foundation
 import simd
 import Testing
+import ArilsRender
 
 @testable import Arils
 
@@ -87,4 +88,240 @@ private func syntheticCharacterImage() -> CGImage {
     let frames = engine.analyzeSpeechTimeline(samples: samples, sampleRate: sampleRate)
     #expect(frames.count == 60)
     #expect(frames[30].open > 0.5)
+}
+
+// MARK: - Automatic view turning
+
+private func settle(_ model: inout QualityTurnModel, gazeX: Float?, direction: QualitySideDirection, seconds: Float = 4) -> Float {
+    var result: Float = 0
+    var elapsed: Float = 0
+    while elapsed < seconds {
+        result = model.step(gazeX: gazeX, sideDirection: direction, deltaTime: 1.0 / 30.0)
+        elapsed += 1.0 / 30.0
+    }
+    return result
+}
+
+@Test func turnModelTurnsTowardTheSupportedSide() {
+    var model = QualityTurnModel()
+    let turn = settle(&model, gazeX: 0.9, direction: .right)
+    #expect(turn > 0.9)
+}
+
+@Test func turnModelCapsTheUnsupportedSideAtTheDepthOnlyRange() {
+    var model = QualityTurnModel()
+    let turn = settle(&model, gazeX: -0.9, direction: .right)
+    #expect(turn < -0.30 && turn > -0.40)
+}
+
+@Test func turnModelDeadZoneIgnoresSmallGazeWander() {
+    var model = QualityTurnModel()
+    let turn = settle(&model, gazeX: 0.2, direction: .right)
+    #expect(abs(turn) < 0.02)
+}
+
+@Test func turnModelEasesBackWhenTheTargetDisappears() {
+    var model = QualityTurnModel()
+    _ = settle(&model, gazeX: 0.9, direction: .right)
+    let turn = settle(&model, gazeX: nil, direction: .right)
+    #expect(abs(turn) < 0.02)
+}
+
+@Test func turnModelUsesNegativeValuesForLeftFacingArt() {
+    var model = QualityTurnModel()
+    let turn = settle(&model, gazeX: -0.9, direction: .left)
+    #expect(turn < -0.9)
+}
+
+@Test @MainActor func currentGazeTargetReflectsExternalTarget() async throws {
+    let engine = try await CharacterEngine.make(image: syntheticCharacterImage())
+    #expect(engine.currentGazeTarget == nil)
+    engine.externalGazeTarget = SIMD2(0.4, -0.1)
+    #expect(engine.currentGazeTarget == SIMD2(0.4, -0.1))
+}
+
+// MARK: - Quality registration layout
+
+@Test func aspectFitRectLettersBoxesAWideImageInATallBounds() {
+    let bounds = CGRect(x: 0, y: 0, width: 100, height: 200)
+    let fit = QualityRegistrationLayout.aspectFitRect(imageSize: CGSize(width: 400, height: 100), in: bounds)
+    // scale = min(100/400, 200/100) = 0.25 -> 100x25, vertically centered.
+    #expect(abs(fit.width - 100) < 0.01)
+    #expect(abs(fit.height - 25) < 0.01)
+    #expect(abs(fit.origin.x - 0) < 0.01)
+    #expect(abs(fit.origin.y - 87.5) < 0.01)
+}
+
+@Test func aspectFitRectLettersBoxesATallImageInAWideBounds() {
+    let bounds = CGRect(x: 0, y: 0, width: 200, height: 100)
+    let fit = QualityRegistrationLayout.aspectFitRect(imageSize: CGSize(width: 100, height: 400), in: bounds)
+    // scale = min(200/100, 100/400) = 0.25 -> 25x100, horizontally centered.
+    #expect(abs(fit.width - 25) < 0.01)
+    #expect(abs(fit.height - 100) < 0.01)
+    #expect(abs(fit.origin.x - 87.5) < 0.01)
+    #expect(abs(fit.origin.y - 0) < 0.01)
+}
+
+private func expectNeckAligned(
+    bounds: CGRect,
+    frontImageSize: CGSize,
+    sideImageSize: CGSize,
+    registration: QualityViewRegistration,
+    sourceLocation: SourceLocation = #_sourceLocation
+) {
+    let frontFit = QualityRegistrationLayout.aspectFitRect(imageSize: frontImageSize, in: bounds)
+    let sideFrame = QualityRegistrationLayout.sideFrame(
+        bounds: bounds,
+        frontImageSize: frontImageSize,
+        sideImageSize: sideImageSize,
+        registration: registration
+    )
+    let frontNeck = CGPoint(
+        x: frontFit.origin.x + CGFloat(registration.frontNeck.x) * frontFit.width,
+        y: frontFit.origin.y + CGFloat(registration.frontNeck.y) * frontFit.height
+    )
+    let sideNeck = CGPoint(
+        x: sideFrame.origin.x + CGFloat(registration.sideNeck.x) * sideFrame.width,
+        y: sideFrame.origin.y + CGFloat(registration.sideNeck.y) * sideFrame.height
+    )
+    #expect(abs(frontNeck.x - sideNeck.x) < 0.01, sourceLocation: sourceLocation)
+    #expect(abs(frontNeck.y - sideNeck.y) < 0.01, sourceLocation: sourceLocation)
+    // The side frame keeps the side image's own aspect ratio, so the side
+    // view's internal aspect-fit fills it exactly (no inner letterboxing).
+    if sideImageSize.width > 0, sideImageSize.height > 0 {
+        let frameAspect = sideFrame.width / sideFrame.height
+        let imageAspect = sideImageSize.width / sideImageSize.height
+        #expect(abs(frameAspect - imageAspect) < 0.01, sourceLocation: sourceLocation)
+    }
+}
+
+@Test func sideFrameAlignsNeckPointsAcrossSquareBoundsWithMismatchedAspects() {
+    let bounds = CGRect(x: 0, y: 0, width: 400, height: 400)
+    let registration = QualityViewRegistration(
+        frontNeck: SIMD2(0.5, 0.55),
+        sideNeck: SIMD2(0.4, 0.6),
+        sideScale: 0.9
+    )
+    expectNeckAligned(
+        bounds: bounds,
+        frontImageSize: CGSize(width: 200, height: 260),
+        sideImageSize: CGSize(width: 150, height: 300),
+        registration: registration
+    )
+}
+
+@Test func sideFrameAlignsNeckPointsWhenBoundsAreWiderThanBothImages() {
+    let bounds = CGRect(x: 0, y: 0, width: 800, height: 300)
+    let registration = QualityViewRegistration(
+        frontNeck: SIMD2(0.5, 0.4),
+        sideNeck: SIMD2(0.45, 0.5),
+        sideScale: 1.3
+    )
+    expectNeckAligned(
+        bounds: bounds,
+        frontImageSize: CGSize(width: 200, height: 260),
+        sideImageSize: CGSize(width: 180, height: 260),
+        registration: registration
+    )
+}
+
+@Test func sideFrameAlignsNeckPointsWhenBoundsAreTallerThanBothImages() {
+    let bounds = CGRect(x: 0, y: 0, width: 250, height: 900)
+    let registration = QualityViewRegistration(
+        frontNeck: SIMD2(0.5, 0.5),
+        sideNeck: SIMD2(0.5, 0.5),
+        sideScale: 1
+    )
+    expectNeckAligned(
+        bounds: bounds,
+        frontImageSize: CGSize(width: 200, height: 260),
+        sideImageSize: CGSize(width: 100, height: 260),
+        registration: registration
+    )
+}
+
+@Test func sideFrameShiftsTowardTheDirectionThatEqualizesNeckHeightWhenNormalizedYDiffers() {
+    // Regression for the Y-flip bug: with a container that is Y-down
+    // (`isFlipped == true`), a *larger* normalized-Y side neck must pull the
+    // side frame's origin *up* (smaller Y) so the two necks still meet,
+    // never down.
+    let bounds = CGRect(x: 0, y: 0, width: 400, height: 400)
+    let frontImageSize = CGSize(width: 200, height: 260)
+    let sideImageSize = CGSize(width: 200, height: 260)
+
+    let lowSideNeck = QualityViewRegistration(frontNeck: SIMD2(0.5, 0.5), sideNeck: SIMD2(0.5, 0.3), sideScale: 1)
+    let highSideNeck = QualityViewRegistration(frontNeck: SIMD2(0.5, 0.5), sideNeck: SIMD2(0.5, 0.7), sideScale: 1)
+
+    let lowFrame = QualityRegistrationLayout.sideFrame(
+        bounds: bounds, frontImageSize: frontImageSize, sideImageSize: sideImageSize, registration: lowSideNeck
+    )
+    let highFrame = QualityRegistrationLayout.sideFrame(
+        bounds: bounds, frontImageSize: frontImageSize, sideImageSize: sideImageSize, registration: highSideNeck
+    )
+
+    // A neck further down inside the side image (larger normalized Y) must
+    // pull the frame's origin further up so that point still lands on the
+    // shared (front) neck height.
+    #expect(highFrame.origin.y < lowFrame.origin.y)
+
+    expectNeckAligned(bounds: bounds, frontImageSize: frontImageSize, sideImageSize: sideImageSize, registration: lowSideNeck)
+    expectNeckAligned(bounds: bounds, frontImageSize: frontImageSize, sideImageSize: sideImageSize, registration: highSideNeck)
+}
+
+@Test @MainActor func qualityEngineKeepsTheSideDirectionalAndStandardEngineSeparate() async throws {
+    let archive = try await AutoRigPipeline().makeQualityArchive(
+        front: syntheticCharacterImage(),
+        side: syntheticCharacterImage(),
+        sideDirection: .right,
+        sideFileName: "side.png"
+    )
+    let quality = try QualityCharacterEngine(archive: archive)
+    quality.viewTurn = -1
+    #expect(quality.sideBlend == 0) // no silent mirroring on the unsupported side
+    quality.viewTurn = 1
+    #expect(quality.sideBlend == 1)
+    #expect(quality.front.viewAngleXOverride == 20)
+    quality.viewTurn = -0.35
+    #expect(quality.sideBlend == 0)
+    #expect(quality.front.viewAngleXOverride == -20)
+    quality.hybrid3DEnabled = false
+    quality.viewTurn = 0.5
+    #expect(abs(quality.sideBlend - 0.5) < 0.001)
+    #expect(quality.front.viewAngleXOverride == 0)
+    #expect(quality.front.avatar.rig == archive.front.rig)
+}
+
+@Test @MainActor func legacyQuality2DLeavesPerspectiveYawUnforced() async throws {
+    var archive = try await AutoRigPipeline().makeQualityArchive(
+        front: syntheticCharacterImage(), side: syntheticCharacterImage(),
+        sideDirection: .right, sideFileName: "legacy-side.png"
+    )
+    archive.front.rig.formatVersion = 1
+    // Model a real legacy front rig: no rotate3D, perspectiveShift retained.
+    if let index = archive.front.rig.parts.firstIndex(where: { $0.kind == .head }) {
+        archive.front.rig.parts[index].deformations.removeAll {
+            if case .rotate3D = $0 { return true }
+            return false
+        }
+        archive.front.rig.parts[index].deformations.append(
+            .perspectiveShift(parameterX: .angleX, parameterY: .angleY, strength: 0.06)
+        )
+    }
+    let quality = try QualityCharacterEngine(archive: archive)
+    quality.hybrid3DEnabled = false
+    quality.viewTurn = 0.5
+    #expect(quality.front.viewAngleXOverride == nil)
+}
+
+@Test func qualityHybridKeepsSmallTurnsOnTheDepthRigBeforeCrossfading() {
+    #expect(QualityHybridTurnModel.profileBlend(viewTurn: 0.3, sideDirection: .right) == 0)
+    let middle = QualityHybridTurnModel.profileBlend(viewTurn: 0.6, sideDirection: .right)
+    #expect(middle > 0 && middle < 1)
+    #expect(QualityHybridTurnModel.profileBlend(viewTurn: 0.9, sideDirection: .right) == 1)
+    #expect(QualityHybridTurnModel.profileBlend(viewTurn: -0.9, sideDirection: .right) == 0)
+}
+
+@Test @MainActor func metalRendererCompilesDepthAndFeatherPipelines() async throws {
+    let avatar = try await AutoRigPipeline().makeAvatar(from: syntheticCharacterImage())
+    _ = try AvatarMetalView(avatar: avatar)
 }

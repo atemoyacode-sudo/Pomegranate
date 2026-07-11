@@ -20,6 +20,11 @@ Pomegranate(Pome)本体から独立した Swift Package で、`import Arils` だ
 - **自発的なくしゃみ** — 数分に一度(既定 平均240秒、`Configuration.sneezeInterval` で調整・`.infinity` で無効化)、誰も操作していなくても「息を吸って目を閉じ→くしゅんっ(頭が前に振れ髪がばさっ)→余韻」の3段モーションが起こる。`engine.triggerSneeze()` で手動発火も可能。
 - **擬似3D** — 首振り(angleX/Y)はパーツ内部だけを放物面状に変位させる `perspectiveShift` で表現。輪郭は動かず内部の顔だけが動くため、「平面が滑っている」ようには見えない。
 - **軽量** — 頂点変形は CPU(数百頂点、マイクロ秒オーダー)、描画は Metal で1パス。ウインドウが完全に隠れると描画停止。リギングは1回だけ実行し、`AvatarArchive` で保存・復元。
+- **Arils-2D-Quality(2枚画像モード)** — 正面+横向きの2枚を独立にリギングし、`viewTurn`(-1〜1)で正面↔横をクロスフェード。首位置・頭サイズの位置合わせは自動(`QualityViewRegistration`)。横画像は宣言された向きにのみ使い、非対応側は左右反転せず正面を維持する。保存形式は `QualityAvatarArchive`(従来の1枚 `AvatarArchive` と完全互換共存)。Quality は**視点差分**(正面⇄横)のみで、**表情差分**(通常⇄笑顔など)を切り替える機構は未実装(表情バリアントは将来機能)。
+- **Quality 2.5D+深度** — 横シルエットの高さ別厚み制約を正面メッシュへ転写したv2リグは、小角度で実3Dヨー/ピッチ回転と透視視差を使う。大角度では横画像へ滑らかにクロスフェードする。旧アーカイブはZ=0と従来`perspectiveShift`を維持する。
+- **自動振り向き** — 既定で `viewTurn` は視線ターゲット(ポインタ/外部ターゲット)に連動し、対象がはっきり横へ動くとバネで滑らかに振り向き、中央へ戻る・消えると正面へ戻る(デッドゾーン付き、`QualityTurnModel`)。`automaticTurn = false` で手動制御に切替可能。
+- **同一キャラ判定** — 2枚が同一人物らしいか(色ヒストグラム・シルエット面積・頭幅の類似度)、顔(目・口)をはっきり読み取れているか(`faceReadabilityConfidence`。表情差分の評価ではない)を保守的なヒューリスティックで評価し、日本語の警告文付き `QualityPairAssessment` を返す(断定せず、確認はホスト側に委ねる)。
+- **複数被写体の選択** — 1枚に複数キャラが写っている場合、`subjectCandidates(from:)` が連結成分ごとの候補を返し、選んだ1体だけをリギングできる(接触・重なりは無理に分離しない)。
 
 ## 使い方
 
@@ -47,6 +52,31 @@ engine.energy = 0.8                               // 元気さ(モーション�
 ```
 
 視線(ビュー内ホバー)と撫で(頭部ドラッグ)はビューが自動処理します。
+
+### 2枚画像(Quality)の使い方
+
+```swift
+let pipeline = AutoRigPipeline()
+
+// 事前判定(任意): 同一キャラらしいか・顔をはっきり読み取れているかの警告を得る
+let assessment = try await pipeline.assessQualityPair(
+    front: frontImage, side: sideImage, sideFileName: "side.png"
+)
+// assessment.warnings をユーザーへ提示して確認を取る
+
+// ビルド(正面+横向き。sideDirection は横画像が向いている方向)
+let archive = try await pipeline.makeQualityArchive(
+    front: frontImage, side: sideImage,
+    sideDirection: .right, sideFileName: "side.png"
+)
+let engine = try QualityCharacterEngine(archive: archive)
+// 既定では視線ターゲットに連動して自動で振り向く。手動制御する場合:
+engine.automaticTurn = false
+engine.viewTurn = 0.6   // -1...1、宣言された側だけ横顔へクロスフェード
+QualityAvatarView(engine: engine)  // SwiftUI
+```
+
+複数キャラが写った画像は `pipeline.subjectCandidates(from:)` → `makeAvatar(from:selecting:)` で1体を選んでリギングできます。
 
 ### デモ
 
@@ -131,11 +161,15 @@ Live2D 準拠の語彙(`angleX/Y/Z`, `eyeLeftOpen`, `mouthOpen`, `mouthForm`, `b
 
 app ターゲットにローカルパッケージとしてリンク済み。橋渡しは `pomegranate/pomegranate/Aril Bridge/` にあり:
 
-- **リギング画面**: 「Arils」ボタンで `CharacterEngine.make(image:)` による自動リギング+プレビュー。その状態で Save Pet すると `SavedPetCharacter.arilsArchiveData` にアーカイブが同梱される
-- **フローティングペット**: `arilsArchiveData` を持つペットは `ArilsPetView` が Arils で描画し、`PetVoiceConversation.isSpeaking` / `speechPlaybackEnergy` を口同期へ、タップを `voice.toggle()` へ中継する
+- **リギング画面**: 「Arils」ボタンで自動リギング+プレビュー(Standard)。横顔を追加インポートすると判定シートを経て Quality プレビューへ。複数被写体の候補選択シートあり。Save Pet は構築済みのアーカイブ(Standard の `arilsArchiveData`、Quality の `qualityArchiveData`)を同梱する
+- **フローティングペット**: Quality アーカイブ持ちは `QualityArilsPetView`、Standard のみは `ArilsPetView` が描画(Quality 優先)。どちらも `PetVoiceConversation.isSpeaking` / `speechPlaybackEnergy` を口同期へ、タップを `voice.toggle()` へ中継する
 - 公式キャラクターと従来ペットは無変更(`Cherry Connection`/`MotionParameters` 経路と併存)
 
 未接続の入力(今後): `TrilobiteEngine` の顔位置 → `engine.externalGazeTarget`、`HesitateCore` の状態 → `engine.energy` の状態連動。
+
+## 3D化ロードマップ
+
+2枚(正面+横向き)から奥行きを推定する Stage A(M1〜M4)は実装済み。設計、実装状況、未実装の Stage B/C は [ROADMAP_3D.md](ROADMAP_3D.md) を参照。
 
 ## 制限(v1)
 
@@ -143,3 +177,4 @@ app ターゲットにローカルパッケージとしてリンク済み。橋�
 - 前髪・後髪は専用レイヤーではなくワープ近似(継ぎ目のない揺れを優先)
 - 腕は体メッシュの側面ワープによる微動のみ(1枚絵からの腕分離は将来課題)
 - 口の開閉はスケール変形(開いた口の内側は描かない)。キーフォーム導入で改善予定
+- 表情バリアント(通常⇄笑顔など)未対応。Quality の2枚は視点(正面⇄横)専用で、表情の切替は行わない

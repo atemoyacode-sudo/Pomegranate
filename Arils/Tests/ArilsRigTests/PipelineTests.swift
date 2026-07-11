@@ -4,6 +4,49 @@ import simd
 import Testing
 
 import ArilsCore
+
+@Test func sideMaskProducesNormalizedThicknessByRow() {
+    var mask = FloatPlane(width: 10, height: 3)
+    for x in 2...7 { mask[x, 1] = 1 }
+    let profile = ThicknessProfile.fromSideMask(mask)
+    #expect(profile.rows == [0, 0.6, 0])
+    #expect(abs(profile.sample(v: 0.5) - 0.6) < 0.001)
+}
+
+@Test func thicknessProfileAlignmentMapsRegisteredNecksToTheSameRow() {
+    let profile = ThicknessProfile(rows: [0, 0.25, 0.5, 0.75, 1])
+    let registration = QualityViewRegistration(
+        frontNeck: SIMD2(0.5, 0.5),
+        sideNeck: SIMD2(0.5, 0.75),
+        sideScale: 1
+    )
+    let aligned = profile.alignedToFront(
+        rowCount: 5,
+        frontImageHeight: 100,
+        sideImageHeight: 100,
+        registration: registration
+    )
+    #expect(abs(aligned.rows[2] - 0.75) < 0.001)
+}
+
+@Test func silhouetteDepthIsZeroOutsideAndRisesSymmetricallyInward() {
+    var front = FloatPlane(width: 9, height: 3)
+    for x in 1...7 { front[x, 1] = 1 }
+    let depth = SilhouetteDepthEstimator(defaultThickness: 0.4).estimate(frontMask: front, sideThickness: nil)
+    #expect(depth[0, 1] == 0)
+    #expect(depth[1, 1] == 0)
+    #expect(depth[4, 1] > depth[3, 1])
+    #expect(abs(depth[2, 1] - depth[6, 1]) < 0.0001)
+    #expect(abs(depth[3, 1] - depth[5, 1]) < 0.0001)
+}
+
+@Test func depthMapRoundTripsAndProducesDebugDump() throws {
+    var map = DepthMap(width: 2, height: 2)
+    map[1, 1] = 0.5
+    let restored = try JSONDecoder().decode(DepthMap.self, from: JSONEncoder().encode(map))
+    #expect(restored == map)
+    #expect(String(decoding: map.debugPGMData().prefix(2), as: UTF8.self) == "P5")
+}
 @testable import ArilsRig
 
 // MARK: - Bitmap & planes
@@ -127,6 +170,206 @@ import ArilsCore
     let context = AnalysisContext(originalImage: opaque.cgImage()!, analysis: opaque)
     let mask = await AlphaSubjectMaskProvider().mask(for: context)
     #expect(mask == nil)
+}
+
+@Test func disconnectedSubjectCandidatesCanBeIsolated() {
+    var mask = FloatPlane(width: 40, height: 24)
+    for y in 3..<21 {
+        for x in 3..<15 { mask[x, y] = 1 }
+        for x in 25..<37 { mask[x, y] = 1 }
+    }
+
+    let candidates = SubjectCandidates.candidates(in: mask)
+    #expect(candidates.count == 2)
+    #expect(candidates[0].normalizedBounds.midX < 0.5)
+    #expect(candidates[1].normalizedBounds.midX > 0.5)
+    #expect(candidates.allSatisfy { $0.normalizedBounds.maxX <= 1 && $0.normalizedBounds.maxY <= 1 })
+
+    let selected = SubjectCandidates.mask(in: mask, selecting: candidates[1].id)
+    #expect(selected != nil)
+    guard let selected else { return }
+    #expect(selected[8, 12] == 0)   // unselected left person becomes transparent
+    #expect(selected[30, 12] == 1)  // selected right person remains
+}
+
+@Test func qualityPairAssessmentKeepsUncertaintyAndNamesSuspectFile() async throws {
+    let pipeline = AutoRigPipeline()
+    let same = try await pipeline.assessQualityPair(
+        front: SyntheticCharacter.cgImage(),
+        side: SyntheticCharacter.cgImage(),
+        sideFileName: "same-character-side.png"
+    )
+    #expect(same.sameCharacterConfidence > 0.9)
+    #expect(!same.warnings.contains {
+        if case .possibleDifferentCharacter = $0 { return true }
+        return false
+    })
+
+    var unrelated = SyntheticCharacter.bitmap()
+    for y in 0..<unrelated.height {
+        for x in 0..<unrelated.width where unrelated.alpha(x: x, y: y) > 0.5 {
+            unrelated.setRGBA(x: x, y: y, SIMD4(0.05, 0.9, 0.1, 1))
+        }
+    }
+    let different = try await pipeline.assessQualityPair(
+        front: SyntheticCharacter.cgImage(),
+        side: unrelated.cgImage()!,
+        sideFileName: "unrelated.png"
+    )
+    #expect(different.warnings.contains {
+        if case let .possibleDifferentCharacter(fileName, probability) = $0 {
+            return fileName == "unrelated.png" && probability >= 0.5
+        }
+        return false
+    })
+}
+
+@Test func qualityPairAssessmentDecodesLegacyExpressionConfidenceKey() throws {
+    // Backward compatibility: archives saved before the
+    // `expressionConfidence` -> `faceReadabilityConfidence` rename must still
+    // decode, from both plist (the archive's real persistence format) and
+    // JSON (easier to eyeball the key names in this test).
+    let legacy = QualityPairAssessmentLegacy(
+        sameCharacterConfidence: 0.82,
+        expressionConfidence: 0.61,
+        warnings: []
+    )
+
+    let plistEncoder = PropertyListEncoder()
+    plistEncoder.outputFormat = .binary
+    let plistData = try plistEncoder.encode(legacy)
+    let decodedFromPlist = try PropertyListDecoder().decode(QualityPairAssessment.self, from: plistData)
+    #expect(abs(decodedFromPlist.sameCharacterConfidence - 0.82) < 0.001)
+    #expect(abs(decodedFromPlist.faceReadabilityConfidence - 0.61) < 0.001)
+    #expect(decodedFromPlist.warnings.isEmpty)
+
+    let jsonData = try JSONEncoder().encode(legacy)
+    let decodedFromJSON = try JSONDecoder().decode(QualityPairAssessment.self, from: jsonData)
+    #expect(abs(decodedFromJSON.faceReadabilityConfidence - 0.61) < 0.001)
+
+    // Re-encoding writes the new key only, not the legacy one.
+    let reencoded = try JSONEncoder().encode(decodedFromJSON)
+    let reencodedObject = try JSONSerialization.jsonObject(with: reencoded) as? [String: Any]
+    #expect(reencodedObject?["faceReadabilityConfidence"] != nil)
+    #expect(reencodedObject?["expressionConfidence"] == nil)
+}
+
+/// Mirrors the pre-rename `QualityPairAssessment` shape (the
+/// `expressionConfidence` key), used only to produce a legacy-format payload
+/// for the decode test above.
+private struct QualityPairAssessmentLegacy: Codable {
+    var sameCharacterConfidence: Float
+    var expressionConfidence: Float
+    var warnings: [QualityPairWarning]
+}
+
+private actor FaceEstimatorCallCounter {
+    private var value = 0
+    func increment() { value += 1 }
+    func read() -> Int { value }
+}
+
+private struct CountingFaceEstimator: FaceLayoutEstimating {
+    let counter: FaceEstimatorCallCounter
+
+    func estimateLayout(context: AnalysisContext, subjectMask: FloatPlane) async -> FaceLayout? {
+        await counter.increment()
+        let width = CGFloat(context.originalImage.width)
+        let height = CGFloat(context.originalImage.height)
+        return FaceLayout(
+            headRect: CGRect(x: width * 0.2, y: height * 0.05, width: width * 0.6, height: height * 0.5),
+            eyeLeftRect: CGRect(x: width * 0.32, y: height * 0.25, width: width * 0.12, height: height * 0.07),
+            eyeRightRect: CGRect(x: width * 0.56, y: height * 0.25, width: width * 0.12, height: height * 0.07),
+            mouthRect: CGRect(x: width * 0.43, y: height * 0.42, width: width * 0.14, height: height * 0.05),
+            confidence: 1
+        )
+    }
+}
+
+@Test func qualityBuildReusesTheFrontPlanInsteadOfEstimatingItAgain() async throws {
+    let counter = FaceEstimatorCallCounter()
+    let pipeline = AutoRigPipeline(faceEstimator: CountingFaceEstimator(counter: counter))
+    _ = try await pipeline.makeQualityArchive(
+        front: SyntheticCharacter.cgImage(), side: SyntheticCharacter.cgImage(),
+        sideDirection: .right, sideFileName: "side.png"
+    )
+    // Pair assessment evaluates front+side once, then each avatar build once.
+    // A fifth call would mean the depth-rig plan was recomputed separately.
+    #expect(await counter.read() == 4)
+}
+
+@Test func sameCharacterConfidenceIsHighForAnIdenticalImagePair() async throws {
+    let pipeline = AutoRigPipeline()
+    let assessment = try await pipeline.assessQualityPair(
+        front: SyntheticCharacter.cgImage(),
+        side: SyntheticCharacter.cgImage(),
+        sideFileName: "identical.png"
+    )
+    #expect(assessment.sameCharacterConfidence > 0.8)
+}
+
+@Test func sameCharacterConfidenceDropsForARecoloredVariant() async throws {
+    // Same silhouette (so head-width/coverage similarity stay ~1), but skin
+    // and shirt colors swapped for a very different palette — isolates the
+    // color histogram signal introduced by the P2 same-character heuristic.
+    var recolored = SyntheticCharacter.bitmap()
+    for y in 0..<recolored.height {
+        for x in 0..<recolored.width {
+            let pixel = recolored.rgba(x: x, y: y)
+            guard pixel.w > 0.01 else { continue }
+            if pixel.x > 0.9, pixel.z < 0.85 {
+                // was skin (0.98, 0.86, 0.76) -> deep purple
+                recolored.setRGBA(x: x, y: y, SIMD4(0.1, 0.05, 0.4, pixel.w))
+            } else if pixel.z > 0.8 {
+                // was shirt (0.55, 0.65, 0.9) -> bright green
+                recolored.setRGBA(x: x, y: y, SIMD4(0.1, 0.8, 0.15, pixel.w))
+            }
+        }
+    }
+
+    let pipeline = AutoRigPipeline()
+    let same = try await pipeline.assessQualityPair(
+        front: SyntheticCharacter.cgImage(),
+        side: SyntheticCharacter.cgImage(),
+        sideFileName: "identical.png"
+    )
+    let recoloredAssessment = try await pipeline.assessQualityPair(
+        front: SyntheticCharacter.cgImage(),
+        side: recolored.cgImage()!,
+        sideFileName: "recolored.png"
+    )
+    #expect(same.sameCharacterConfidence - recoloredAssessment.sameCharacterConfidence > 0.15)
+}
+
+@Test func qualityArchiveRoundTrips() async throws {
+    let archive = try await AutoRigPipeline().makeQualityArchive(
+        front: SyntheticCharacter.cgImage(),
+        side: SyntheticCharacter.cgImage(),
+        sideDirection: .right,
+        sideFileName: "side.png"
+    )
+    let restored = try QualityAvatarArchive(data: archive.data())
+    #expect(restored.formatVersion == QualityAvatarArchive.currentFormatVersion)
+    #expect(restored.sideDirection == .right)
+    #expect(restored.front.rig == archive.front.rig)
+    #expect(restored.side.rig == archive.side.rig)
+}
+
+@Test func qualityArchivePersistsPresentationModeAndLegacyDefaultsTo3D() async throws {
+    var archive = try await AutoRigPipeline().makeQualityArchive(
+        front: SyntheticCharacter.cgImage(), side: SyntheticCharacter.cgImage(),
+        sideDirection: .right, sideFileName: "side.png"
+    )
+    archive.preferredPresentationMode = .twoD
+    let restored = try QualityAvatarArchive(data: archive.data())
+    #expect(restored.preferredPresentationMode == .twoD)
+
+    var object = try #require(PropertyListSerialization.propertyList(
+        from: archive.data(), options: [], format: nil
+    ) as? [String: Any])
+    object.removeValue(forKey: "preferredPresentationMode")
+    let legacyData = try PropertyListSerialization.data(fromPropertyList: object, format: .binary, options: 0)
+    #expect(try QualityAvatarArchive(data: legacyData).preferredPresentationMode == .threeD)
 }
 
 // MARK: - Planner & layers

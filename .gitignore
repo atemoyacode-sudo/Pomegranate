@@ -30,5 +30,9 @@ logs/
 *.local
 xcuserdata/
 *.xcuserstate
+
+# Local development instructions and scratch notes
+AGENTS.md
+temporary.md
 xcuserdata/
 *.xcuserstate

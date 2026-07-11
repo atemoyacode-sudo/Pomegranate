@@ -47,10 +47,15 @@ public final class MetalAvatarRenderer: AvatarRendering {
 
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
-    private let pipelineState: MTLRenderPipelineState
-    private let evaluator: DeformationEvaluator
+    private let legacyPipelineState: MTLRenderPipelineState
+    private let opaquePipelineState: MTLRenderPipelineState
+    private let featherPipelineState: MTLRenderPipelineState
+    private let opaqueDepthState: MTLDepthStencilState
+    private let featherDepthState: MTLDepthStencilState
+    private let evaluator: DeformationEvaluator3D
     private var parts: [PartResources] = []
     private let imageSize: SIMD2<Float>
+    private let usesDepth: Bool
 
     public init(device: MTLDevice, avatar: RiggedAvatar, colorPixelFormat: MTLPixelFormat) throws {
         self.device = device
@@ -58,8 +63,9 @@ public final class MetalAvatarRenderer: AvatarRendering {
             throw RendererError.deviceUnavailable
         }
         self.commandQueue = queue
-        self.evaluator = DeformationEvaluator(rig: avatar.rig)
+        self.evaluator = DeformationEvaluator3D(rig: avatar.rig)
         self.imageSize = SIMD2(Float(avatar.rig.imageWidth), Float(avatar.rig.imageHeight))
+        self.usesDepth = avatar.rig.parts.contains { $0.mesh.depths.contains { abs($0) > 0.0001 } }
 
         let library: MTLLibrary
         do {
@@ -80,7 +86,27 @@ public final class MetalAvatarRenderer: AvatarRendering {
         attachment.sourceAlphaBlendFactor = .one
         attachment.destinationRGBBlendFactor = .oneMinusSourceAlpha
         attachment.destinationAlphaBlendFactor = .oneMinusSourceAlpha
-        self.pipelineState = try device.makeRenderPipelineState(descriptor: descriptor)
+        descriptor.depthAttachmentPixelFormat = .depth32Float
+        self.legacyPipelineState = try device.makeRenderPipelineState(descriptor: descriptor)
+        descriptor.fragmentFunction = library.makeFunction(name: "arils_fragment_opaque")
+        self.opaquePipelineState = try device.makeRenderPipelineState(descriptor: descriptor)
+        descriptor.fragmentFunction = library.makeFunction(name: "arils_fragment_feather")
+        self.featherPipelineState = try device.makeRenderPipelineState(descriptor: descriptor)
+
+        let opaqueDepth = MTLDepthStencilDescriptor()
+        opaqueDepth.depthCompareFunction = .lessEqual
+        opaqueDepth.isDepthWriteEnabled = true
+        guard let opaqueState = device.makeDepthStencilState(descriptor: opaqueDepth) else {
+            throw RendererError.deviceUnavailable
+        }
+        self.opaqueDepthState = opaqueState
+        let featherDepth = MTLDepthStencilDescriptor()
+        featherDepth.depthCompareFunction = .lessEqual
+        featherDepth.isDepthWriteEnabled = false
+        guard let featherState = device.makeDepthStencilState(descriptor: featherDepth) else {
+            throw RendererError.deviceUnavailable
+        }
+        self.featherDepthState = featherState
 
         for part in avatar.rig.partsInDrawOrder {
             guard let cgImage = avatar.textures[part.id] else { continue }
@@ -96,7 +122,7 @@ public final class MetalAvatarRenderer: AvatarRendering {
             let vertexCount = part.mesh.vertexCount
             guard vertexCount > 0,
                   let vertexBuffer = device.makeBuffer(
-                      length: vertexCount * MemoryLayout<SIMD4<Float>>.stride,
+                    length: vertexCount * MemoryLayout<GPUVertex>.stride,
                       options: .storageModeShared
                   ),
                   let indexBuffer = device.makeBuffer(
@@ -145,10 +171,19 @@ public final class MetalAvatarRenderer: AvatarRendering {
         return texture
     }
 
+    private struct GPUVertex {
+        var position: SIMD4<Float>
+        var uv: SIMD2<Float>
+        var padding: SIMD2<Float> = .zero
+    }
+
     private struct Uniforms {
         var scale: SIMD2<Float>
         var offset: SIMD2<Float>
         var opacity: Float
+        var cameraDistance: Float
+        var depthRange: Float
+        var zBias: Float
     }
 
     public func draw(
@@ -168,13 +203,11 @@ public final class MetalAvatarRenderer: AvatarRendering {
                 continue
             }
             let destination = part.vertexBuffer.contents()
-                .assumingMemoryBound(to: SIMD4<Float>.self)
+                .assumingMemoryBound(to: GPUVertex.self)
             for index in 0..<part.vertexCount {
-                destination[index] = SIMD4(
-                    vertices[index].x,
-                    vertices[index].y,
-                    part.uvs[index].x,
-                    part.uvs[index].y
+                destination[index] = GPUVertex(
+                    position: SIMD4(vertices[index].x, vertices[index].y, vertices[index].z, 1),
+                    uv: part.uvs[index]
                 )
             }
         }
@@ -193,9 +226,16 @@ public final class MetalAvatarRenderer: AvatarRendering {
               let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
             return
         }
-        encoder.setRenderPipelineState(pipelineState)
-        for part in parts {
-            var uniforms = Uniforms(scale: ndcScale, offset: ndcOffset, opacity: part.opacity)
+        let cameraDistance = imageSize.y * 6.35 // approximately a 9-degree vertical FOV
+        let depthRange = max(imageSize.x, imageSize.y) * 4
+        func draw(_ part: PartResources, pipeline: MTLRenderPipelineState, depth: MTLDepthStencilState) {
+            var uniforms = Uniforms(
+                scale: ndcScale, offset: ndcOffset, opacity: part.opacity,
+                cameraDistance: cameraDistance, depthRange: depthRange,
+                zBias: Float(parts.firstIndex { $0.partID == part.partID } ?? 0) * 0.000_01
+            )
+            encoder.setRenderPipelineState(pipeline)
+            encoder.setDepthStencilState(depth)
             encoder.setVertexBuffer(part.vertexBuffer, offset: 0, index: 0)
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
@@ -207,6 +247,14 @@ public final class MetalAvatarRenderer: AvatarRendering {
                 indexBuffer: part.indexBuffer,
                 indexBufferOffset: 0
             )
+        }
+        // Legacy flat rigs retain their exact painter-order blend. Depth rigs
+        // use cutout+feather so transparent texels never occlude lower layers.
+        if usesDepth {
+            for part in parts { draw(part, pipeline: opaquePipelineState, depth: opaqueDepthState) }
+            for part in parts { draw(part, pipeline: featherPipelineState, depth: featherDepthState) }
+        } else {
+            for part in parts { draw(part, pipeline: legacyPipelineState, depth: featherDepthState) }
         }
         encoder.endEncoding()
         commandBuffer.present(drawable)

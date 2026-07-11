@@ -175,3 +175,91 @@ private func part(
         }
     }
 }
+
+@Test func legacyMeshWithoutDepthDecodesFlatAndKeepsPerspectiveShift() throws {
+    let mesh = DeformableMesh.grid(rect: CGRect(x: 0, y: 0, width: 10, height: 10), columns: 1, rows: 1)
+    var object = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(mesh)) as? [String: Any])
+    object.removeValue(forKey: "depths")
+    let restored = try JSONDecoder().decode(
+        DeformableMesh.self,
+        from: JSONSerialization.data(withJSONObject: object)
+    )
+    #expect(restored.depths == [0, 0, 0, 0])
+}
+
+@Test func depthRigUsesRigidYawAndMovesChildrenInThreeDimensions() {
+    let plan = PartPlanner.plan(
+        layout: FaceLayout(
+            headRect: CGRect(x: 40, y: 20, width: 120, height: 120),
+            eyeLeftRect: CGRect(x: 65, y: 75, width: 20, height: 12),
+            eyeRightRect: CGRect(x: 115, y: 75, width: 20, height: 12),
+            mouthRect: CGRect(x: 90, y: 110, width: 20, height: 10),
+            confidence: 1
+        ),
+        subjectMask: FloatPlane(width: 10, height: 13, fill: 1),
+        imageWidth: 200,
+        imageHeight: 260
+    )
+    let depth = DepthMap(width: 10, height: 13, fill: 0.2)
+    let rig = BindingSynthesizer.makeDepthRig(plan: plan, depthMap: depth)
+    #expect(rig.formatVersion == 2)
+    #expect(rig.firstPart(ofKind: .head)?.deformations.contains {
+        if case .rotate3D(parameter: .angleX, axis: .y, _, _) = $0 { return true }
+        return false
+    } == true)
+    #expect(rig.firstPart(ofKind: .head)?.deformations.contains {
+        if case .perspectiveShift = $0 { return true }
+        return false
+    } == false)
+
+    let evaluator = DeformationEvaluator3D(rig: rig)
+    let rest = evaluator.evaluate(parameters: [:])
+    let turned = evaluator.evaluate(parameters: [.angleX: 20])
+    let eyeID = try? #require(rig.firstPart(ofKind: .eyeLeft)?.id)
+    if let eyeID, let before = rest[eyeID], let after = turned[eyeID] {
+        #expect(zip(before, after).contains { abs($0.0.z - $0.1.z) > 0.1 })
+    }
+}
+
+@Test func depthYawUsesTheBodyTransformedNeckPivot() {
+    let body = part(
+        id: "body",
+        rect: CGRect(x: 0, y: 0, width: 100, height: 100),
+        deformations: [.translate(parameter: .bodyY, gainX: 0, gainY: -0.1)]
+    )
+    var head = part(
+        id: "head",
+        parentID: "body",
+        rect: CGRect(x: 25, y: 0, width: 50, height: 50),
+        pivot: SIMD2(0.5, 1),
+        deformations: [.rotate3D(parameter: .angleX, axis: .y, pivot: SIMD3(0.5, 1, 0), degreesPerUnit: 1)]
+    )
+    head.kind = .head
+    head.mesh.depths = [Float](repeating: 10, count: head.mesh.vertexCount)
+    let rig = makeRig(parts: [body, head])
+    let evaluator = DeformationEvaluator3D(rig: rig)
+    let movedOnly = evaluator.evaluate(parameters: [.bodyY: 1, .angleX: 0])["head"]!
+    let movedAndTurned = evaluator.evaluate(parameters: [.bodyY: 1, .angleX: 20])["head"]!
+    // Bottom-center neck vertex remains anchored through body translation.
+    let neckIndex = 7 // 3x3 grid: bottom row, center column
+    #expect(simd_distance(movedOnly[neckIndex], movedAndTurned[neckIndex]) < 0.001)
+}
+
+@Test func depthRigUsesTheExplicitSideWidthScale() {
+    let plan = PartPlanner.plan(
+        layout: FaceLayout(
+            headRect: CGRect(x: 20, y: 10, width: 60, height: 60),
+            eyeLeftRect: .zero, eyeRightRect: .zero, mouthRect: .zero, confidence: 1
+        ),
+        subjectMask: FloatPlane(width: 10, height: 10, fill: 1),
+        imageWidth: 100,
+        imageHeight: 100
+    )
+    let rig = BindingSynthesizer.makeDepthRig(
+        plan: plan,
+        depthMap: DepthMap(width: 10, height: 10, fill: 0.25),
+        depthScalePixels: 200
+    )
+    let depths = rig.firstPart(ofKind: .head)!.mesh.depths
+    #expect(depths.allSatisfy { abs($0 - 50) < 0.001 })
+}

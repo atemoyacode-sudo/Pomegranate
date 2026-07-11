@@ -12,6 +12,9 @@ import simd
 public struct DeformableMesh: Codable, Equatable, Sendable {
     /// Rest positions in source-image pixel coordinates (y grows downward).
     public var vertices: [SIMD2<Float>]
+    /// Per-vertex rest depth in source-image pixel units. Legacy meshes omit
+    /// this field and decode as a flat Z=0 surface.
+    public var depths: [Float]
     /// Texture coordinates in [0, 1] within the part texture (v grows downward).
     public var uvs: [SIMD2<Float>]
     /// Triangle list indices into `vertices`/`uvs`.
@@ -22,16 +25,41 @@ public struct DeformableMesh: Codable, Equatable, Sendable {
 
     public init(
         vertices: [SIMD2<Float>],
+        depths: [Float]? = nil,
         uvs: [SIMD2<Float>],
         indices: [UInt32],
         columns: Int = 0,
         rows: Int = 0
     ) {
         self.vertices = vertices
+        self.depths = depths ?? [Float](repeating: 0, count: vertices.count)
+        precondition(self.depths.count == vertices.count)
         self.uvs = uvs
         self.indices = indices
         self.columns = columns
         self.rows = rows
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case vertices, depths, uvs, indices, columns, rows
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        vertices = try container.decode([SIMD2<Float>].self, forKey: .vertices)
+        depths = try container.decodeIfPresent([Float].self, forKey: .depths)
+            ?? [Float](repeating: 0, count: vertices.count)
+        guard depths.count == vertices.count else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .depths,
+                in: container,
+                debugDescription: "Depth count must match vertex count"
+            )
+        }
+        uvs = try container.decode([SIMD2<Float>].self, forKey: .uvs)
+        indices = try container.decode([UInt32].self, forKey: .indices)
+        columns = try container.decode(Int.self, forKey: .columns)
+        rows = try container.decode(Int.self, forKey: .rows)
     }
 
     /// Builds a regular grid covering `rect` with `columns` x `rows` cells.

@@ -51,6 +51,10 @@ public final class CharacterEngine {
     /// Optional external gaze target, normalized -1...1 (x right, y up),
     /// e.g. from a camera face position. Takes precedence over the pointer.
     public var externalGazeTarget: SIMD2<Float>?
+    /// Optional renderer-facing yaw override in degrees. Quality uses this to
+    /// make manual and automatic hybrid turns drive the v2 depth rig exactly;
+    /// Standard engines leave it nil and retain motion-generated yaw.
+    public var viewAngleXOverride: Float?
     /// Called when the user clicks the character without dragging. The engine
     /// view consumes mouse events, so hosts hook tap-to-interact here.
     public var onTap: (() -> Void)?
@@ -150,13 +154,26 @@ public final class CharacterEngine {
     /// Resolves one parameter frame. Rendering views call this automatically;
     /// call it directly when driving a custom renderer.
     public func parameters(at time: Double) -> [ParameterID: Float] {
-        controller.update(at: time, inputs: currentInputs(at: time))
+        var values = controller.update(at: time, inputs: currentInputs(at: time))
+        if let viewAngleXOverride {
+            values[.angleX] = min(max(viewAngleXOverride, -20), 20)
+        }
+        return values
     }
 
     /// Makes the character sneeze on the next frame (they also sneeze
     /// spontaneously; see `Configuration.sneezeInterval`).
     public func triggerSneeze() {
         controller.requestSneeze()
+    }
+
+    /// The gaze target the motion system currently sees: the external target
+    /// if set, else the pointer hovering the view, normalized -1...1 around
+    /// the head (x right, y up). nil when nothing is being watched. Exposed so
+    /// wrappers (the Quality two-view engine) can derive behavior — like
+    /// turning toward whatever the character is looking at.
+    public var currentGazeTarget: SIMD2<Float>? {
+        externalGazeTarget ?? hoverImagePoint.map(gazeTarget(fromImagePoint:))
     }
 
     // MARK: - Audio

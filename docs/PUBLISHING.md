@@ -1,6 +1,6 @@
-# Publishing Pomegranate Beta v0.2.0
+# Publishing Pomegranate v1.0.0
 
-This checklist is for the first public GitHub release.
+This checklist is for publishing Pomegranate on GitHub.
 
 ## 1. Decide What You Are Publishing
 
@@ -44,14 +44,14 @@ Review `git status` carefully. Files that should not be staged include:
 Then commit:
 
 ```sh
-git commit -m "Release Pomegranate beta v0.2.0"
+git commit -m "Release Pomegranate v1.0.0"
 ```
 
 ## 4. GitHub Repository
 
-Create a new GitHub repository named `pomegranate` or `pomegranate-beta`.
+Create a new GitHub repository named `pomegranate`.
 
-Recommended settings for a first public beta:
+Recommended settings for a public release:
 
 - Visibility: private first, then switch to public after checking the pushed repository.
 - README: do not auto-generate if you are pushing this existing README.
@@ -70,9 +70,9 @@ git push -u origin main
 
 After pushing, create a GitHub release:
 
-- Tag: `v0.2.0-beta`
-- Title: `Pomegranate Beta v0.2.0`
-- Notes: mention that this is a macOS SwiftUI prototype, not a stable product.
+- Tag: `v1.0.0`
+- Title: `Pomegranate v1.0.0`
+- Notes: mention that this is a research-oriented macOS SwiftUI application.
 - Attach binaries only if you have intentionally built, signed, and checked them.
 
 ## 6. Final Pre-Public Checklist

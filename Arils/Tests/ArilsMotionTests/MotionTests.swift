@@ -374,6 +374,22 @@ private func sineWave(frequency: Double, amplitude: Float, count: Int, sampleRat
     #expect(frame!.open > 0.3)
 }
 
+@Test func invalidSampleRatesAreSafeForLiveAndDirectAnalysis() {
+    let analyzer = LipSyncAnalyzer()
+    let loudWindow = [Float](repeating: 0.4, count: 1024)
+
+    // Direct callers still receive level-driven openness, but no spectral
+    // shape when there is no valid frequency scale.
+    let direct = analyzer.analyze(window: loudWindow, sampleRate: 0)
+    #expect(direct.open > 0.5)
+    #expect(direct.form == 0)
+
+    // The live path ignores a malformed audio-format buffer, instead of
+    // retaining a zero rate that would later reach spectral bin calculation.
+    analyzer.push(samples: loudWindow, sampleRate: 0)
+    #expect(analyzer.currentFrame() == nil)
+}
+
 @Test func timelineAnalysisCoversWholeClip() {
     let analyzer = LipSyncAnalyzer()
     let sampleRate = 24_000.0
@@ -383,4 +399,13 @@ private func sineWave(frequency: Double, amplitude: Float, count: Int, sampleRat
     #expect(frames.count == 60) // 1 second of audio
     #expect(frames[15].open > 0.5)  // during the tone
     #expect(frames[55].open < 0.05) // during the silence
+}
+
+@Test func timelineAnalysisIncludesPartialFinalFrame() {
+    let analyzer = LipSyncAnalyzer()
+    let sampleRate = 24_000.0
+    let samples = sineWave(frequency: 300, amplitude: 0.4, count: 24_001, sampleRate: sampleRate)
+    let frames = analyzer.analyzeTimeline(samples: samples, sampleRate: sampleRate, frameRate: 60)
+    #expect(frames.count == 61)
+    #expect(frames.last!.open > 0.5)
 }

@@ -22,7 +22,14 @@ public struct VisionFaceEstimator: FaceLayoutEstimating {
         } catch {
             return nil
         }
-        guard let face = request.results?.max(by: { $0.confidence < $1.confidence }),
+        // A selected candidate supplies its own mask. Do not let an unrelated,
+        // higher-confidence face elsewhere in the source image win selection.
+        let facesInSubject = request.results?.filter { face in
+            let centerX = face.boundingBox.midX
+            let centerY = 1 - face.boundingBox.midY // Vision bottom-left → mask top-left
+            return subjectMask.sample(u: Float(centerX), v: Float(centerY)) >= 0.25
+        }
+        guard let face = facesInSubject?.max(by: { $0.confidence < $1.confidence }),
               face.confidence >= minimumObservationConfidence,
               let landmarks = face.landmarks else {
             return nil

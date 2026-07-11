@@ -11,6 +11,7 @@ public protocol RiggingPipeline: Sendable {
 public enum RiggingError: Error, Equatable {
     case imageUnreadable
     case faceNotFound
+    case subjectNotFound
     case textureEncodingFailed
 }
 
@@ -55,6 +56,107 @@ public struct AutoRigPipeline: RiggingPipeline {
     }
 
     public func makeAvatar(from image: CGImage) async throws -> RiggedAvatar {
+        let prepared = try await prepare(image: image)
+        return try await makeAvatar(prepared: prepared, subjectMask: prepared.subjectMask)
+    }
+
+    /// Returns separately selectable foreground regions. Touching or overlapping
+    /// figures intentionally remain one candidate; this API never guesses a
+    /// separation that is not present in the mask.
+    public func subjectCandidates(from image: CGImage) async throws -> [RiggingSubjectCandidate] {
+        let prepared = try await prepare(image: image)
+        return SubjectCandidates.candidates(in: prepared.subjectMask)
+    }
+
+    /// Auto-rigs just one previously discovered candidate, making every other
+    /// disconnected foreground component transparent before layer extraction.
+    public func makeAvatar(from image: CGImage, selecting candidate: RiggingSubjectCandidate) async throws -> RiggedAvatar {
+        let prepared = try await prepare(image: image)
+        guard let selectedMask = SubjectCandidates.mask(in: prepared.subjectMask, selecting: candidate.id) else {
+            throw RiggingError.subjectNotFound
+        }
+        return try await makeAvatar(prepared: prepared, subjectMask: selectedMask)
+    }
+
+    /// Assesses whether two references are usable as a front/profile quality
+    /// pair. The result is advisory and intentionally preserves uncertainty.
+    public func assessQualityPair(
+        front: CGImage,
+        side: CGImage,
+        sideFileName: String,
+        frontCandidate: RiggingSubjectCandidate? = nil,
+        sideCandidate: RiggingSubjectCandidate? = nil
+    ) async throws -> QualityPairAssessment {
+        let frontInput = try await prepare(image: front)
+        let sideInput = try await prepare(image: side)
+        let frontMask = try selectedMask(for: frontCandidate, in: frontInput)
+        let sideMask = try selectedMask(for: sideCandidate, in: sideInput)
+        return await QualityPairInspector.assess(
+            front: (frontInput.context, frontMask),
+            side: (sideInput.context, sideMask),
+            faceEstimator: faceEstimator,
+            sideFileName: sideFileName
+        )
+    }
+
+    /// Builds and archives both independently rigged views after reporting
+    /// confidence. The caller decides whether warnings require confirmation.
+    public func makeQualityArchive(
+        front: CGImage,
+        side: CGImage,
+        sideDirection: QualitySideDirection,
+        sideFileName: String,
+        frontCandidate: RiggingSubjectCandidate? = nil,
+        sideCandidate: RiggingSubjectCandidate? = nil
+    ) async throws -> QualityAvatarArchive {
+        let frontInput = try await prepare(image: front)
+        let sideInput = try await prepare(image: side)
+        let frontMask = try selectedMask(for: frontCandidate, in: frontInput)
+        let sideMask = try selectedMask(for: sideCandidate, in: sideInput)
+        let assessment = await QualityPairInspector.assess(
+            front: (frontInput.context, frontMask),
+            side: (sideInput.context, sideMask),
+            faceEstimator: faceEstimator,
+            sideFileName: sideFileName
+        )
+        var frontBuild = try await buildAvatar(prepared: frontInput, subjectMask: frontMask)
+        let sideBuild = try await buildAvatar(prepared: sideInput, subjectMask: sideMask)
+        let sideAvatar = sideBuild.avatar
+        let registration = QualityViewRegistration.automatic(front: frontBuild.avatar.rig, side: sideAvatar.rig)
+        let thickness = ThicknessProfile.fromSideMask(sideMask).alignedToFront(
+            rowCount: frontMask.height,
+            frontImageHeight: frontInput.source.height,
+            sideImageHeight: sideInput.source.height,
+            registration: registration
+        )
+        let depth = SilhouetteDepthEstimator().estimate(frontMask: frontMask, sideThickness: thickness)
+        frontBuild.avatar.rig = BindingSynthesizer.makeDepthRig(
+            plan: frontBuild.plan,
+            depthMap: depth,
+            depthScalePixels: Float(sideInput.source.width) * registration.sideScale
+        )
+        return try QualityAvatarArchive(
+            front: AvatarArchive(avatar: frontBuild.avatar),
+            side: AvatarArchive(avatar: sideAvatar),
+            sideDirection: sideDirection,
+            registration: registration,
+            assessment: assessment
+        )
+    }
+
+    private struct PreparedInput {
+        var source: Bitmap
+        var context: AnalysisContext
+        var subjectMask: FloatPlane
+        var maskIsAuthoritative: Bool
+    }
+
+    private struct AvatarBuild {
+        var avatar: RiggedAvatar
+        var plan: PartPlan
+    }
+
+    private func prepare(image: CGImage) async throws -> PreparedInput {
         guard let source = Bitmap(image: image) else {
             throw RiggingError.imageUnreadable
         }
@@ -72,21 +174,34 @@ public struct AutoRigPipeline: RiggingPipeline {
         }
         guard let mask = subjectMask else { throw RiggingError.faceNotFound }
 
-        guard let layout = await faceEstimator.estimateLayout(context: context, subjectMask: mask) else {
+        return PreparedInput(
+            source: source,
+            context: context,
+            subjectMask: mask,
+            maskIsAuthoritative: maskIsAuthoritative
+        )
+    }
+
+    private func makeAvatar(prepared: PreparedInput, subjectMask: FloatPlane) async throws -> RiggedAvatar {
+        try await buildAvatar(prepared: prepared, subjectMask: subjectMask).avatar
+    }
+
+    private func buildAvatar(prepared: PreparedInput, subjectMask: FloatPlane) async throws -> AvatarBuild {
+        guard let layout = await faceEstimator.estimateLayout(context: prepared.context, subjectMask: subjectMask) else {
             throw RiggingError.faceNotFound
         }
 
         let plan = PartPlanner.plan(
             layout: layout,
-            subjectMask: mask,
-            imageWidth: source.width,
-            imageHeight: source.height
+            subjectMask: subjectMask,
+            imageWidth: prepared.source.width,
+            imageHeight: prepared.source.height
         )
         let layers = LayerFactory.extract(
-            source: source,
-            subjectMask: mask,
+            source: prepared.source,
+            subjectMask: subjectMask,
             plan: plan,
-            sharpenMaskEdges: !maskIsAuthoritative
+            sharpenMaskEdges: !prepared.maskIsAuthoritative
         )
         let rig = BindingSynthesizer.makeRig(plan: plan)
 
@@ -104,6 +219,17 @@ public struct AutoRigPipeline: RiggingPipeline {
             }
             textures[partID] = cgImage
         }
-        return RiggedAvatar(rig: rig, textures: textures)
+        return AvatarBuild(avatar: RiggedAvatar(rig: rig, textures: textures), plan: plan)
+    }
+
+    private func selectedMask(
+        for candidate: RiggingSubjectCandidate?,
+        in prepared: PreparedInput
+    ) throws -> FloatPlane {
+        guard let candidate else { return prepared.subjectMask }
+        guard let selected = SubjectCandidates.mask(in: prepared.subjectMask, selecting: candidate.id) else {
+            throw RiggingError.subjectNotFound
+        }
+        return selected
     }
 }

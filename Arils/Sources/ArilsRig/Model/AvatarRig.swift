@@ -46,7 +46,7 @@ public struct PhysicsRig: Codable, Equatable, Sendable {
 /// The complete, serializable rig document: everything needed to animate a
 /// character except the pixel data itself (see `AvatarArchive` for that).
 public struct AvatarRig: Codable, Equatable, Sendable {
-    public static let currentFormatVersion = 1
+    public static let currentFormatVersion = 2
 
     public var formatVersion: Int
     /// Source image dimensions in pixels; all part rects/meshes live in this space.

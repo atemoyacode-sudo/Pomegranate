@@ -56,7 +56,10 @@ public final class LipSyncAnalyzer: @unchecked Sendable {
 
     /// Feeds PCM samples (mono; interleave-averaged upstream if needed).
     public func push(samples: [Float], sampleRate: Double) {
-        guard !samples.isEmpty else { return }
+        // An audio route can briefly report an unusable format while it is
+        // being reconfigured. Ignore that buffer rather than storing a zero
+        // or non-finite rate that would make spectral bin calculation trap.
+        guard !samples.isEmpty, sampleRate.isFinite, sampleRate > 0 else { return }
         lock.lock()
         defer { lock.unlock() }
         self.sampleRate = sampleRate
@@ -113,6 +116,13 @@ public final class LipSyncAnalyzer: @unchecked Sendable {
         let decibels = 20 * log10(max(rms, 1e-6))
         let open = Interpolation.clamp((decibels + 42) / 28, 0...1)
 
+        // `analyze` is public, so callers can bypass `push`. A sample rate is
+        // required only for spectral bands; retain the level-driven openness
+        // and use neutral form when no valid frequency scale is available.
+        guard sampleRate.isFinite, sampleRate > 0 else {
+            return LipSyncFrame(open: open, form: 0)
+        }
+
         // Spectral tilt from the full window.
         var form: Float = 0
         if let dft, open > 0.02 {
@@ -154,7 +164,7 @@ public final class LipSyncAnalyzer: @unchecked Sendable {
         frameRate: Double = 60
     ) -> [LipSyncFrame] {
         guard !samples.isEmpty, sampleRate > 0, frameRate > 0 else { return [] }
-        let frameCount = Int(Double(samples.count) / sampleRate * frameRate)
+        let frameCount = Int(ceil(Double(samples.count) / sampleRate * frameRate))
         var frames: [LipSyncFrame] = []
         frames.reserveCapacity(frameCount)
         for frameIndex in 0..<max(1, frameCount) {

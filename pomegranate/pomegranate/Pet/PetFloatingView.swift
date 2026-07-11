@@ -78,7 +78,20 @@ struct PetFloatingView: View {
                     // Imported characters saved with the Arils engine render
                     // through it directly: the engine drives its own display
                     // loop, so it lives outside the TimelineView motion path.
-                    if let arilsArchiveData = asset.arilsArchiveData, asset.officialCharacter == nil {
+                    // The two-view Quality archive wins over the standard one.
+                    if let qualityArchiveData = asset.qualityArchiveData, asset.officialCharacter == nil {
+                        QualityArilsPetView(
+                            archiveData: qualityArchiveData,
+                            voice: voice,
+                            onTap: {
+                                NSApp.activate(ignoringOtherApps: true)
+                                voice.toggle()
+                            }
+                        )
+                        .frame(width: 190, height: 230)
+                        .scaleEffect(characterScale, anchor: .bottom)
+                        .animation(.spring(response: 0.28, dampingFraction: 0.58), value: characterScale)
+                    } else if let arilsArchiveData = asset.arilsArchiveData, asset.officialCharacter == nil {
                         ArilsPetView(
                             archiveData: arilsArchiveData,
                             voice: voice,

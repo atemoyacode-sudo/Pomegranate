@@ -23,6 +23,12 @@ public enum SwayProfile: String, Codable, Sendable {
     case bell
 }
 
+public enum Rotation3DAxis: String, Codable, Sendable {
+    case x
+    case y
+    case z
+}
+
 /// One data-driven deformation rule: how a parameter moves this part's vertices.
 ///
 /// Ops are *data*, not code — a rig document fully describes its own behavior,
@@ -46,6 +52,15 @@ public enum DeformationOp: Codable, Equatable, Sendable {
 
     /// Rigid rotation around `pivot`. Inherited by child parts.
     case rotate(parameter: ParameterID, pivot: SIMD2<Float>, degreesPerUnit: Float)
+
+    /// Rigid 3D rotation around a part-local pivot. Only v2 depth rigs emit
+    /// this operation; legacy documents retain `perspectiveShift`.
+    case rotate3D(
+        parameter: ParameterID,
+        axis: Rotation3DAxis,
+        pivot: SIMD3<Float>,
+        degreesPerUnit: Float
+    )
 
     /// Scale about `pivot`; factor = 1 + gain * deviation. Inherited by children.
     case scale(parameter: ParameterID, pivot: SIMD2<Float>, gainX: Float, gainY: Float)
@@ -71,7 +86,7 @@ public enum DeformationOp: Codable, Equatable, Sendable {
     /// Whether the op contributes to the affine transform children inherit.
     public var isAffine: Bool {
         switch self {
-        case .translate, .rotate, .scale:
+        case .translate, .rotate, .rotate3D, .scale:
             true
         case .perspectiveShift, .regionSway:
             false

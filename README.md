@@ -1,8 +1,8 @@
-# Pomegranate Beta v0.2.0
+# Pomegranate v1.0.0
 
 Pomegranate is a SwiftUI macOS prototype for an "awkward motion AI" companion: a small character that feels hesitant, alive, and responsive to simple state, voice, camera, and pet-window interactions.
 
-This is an early beta/prototype, not a polished product. The project intentionally keeps the motion bridge readable: AI/core state flows through Cherry Connection before it reaches the renderers, and camera/microphone input stays inside trilobite Engine.
+Pomegranate is an evolving research-oriented application rather than a polished commercial product. The project intentionally keeps the motion bridge readable: AI/core state flows through Cherry Connection before it reaches the renderers, and camera/microphone input stays inside trilobite Engine.
 
 ## What Works
 
@@ -43,6 +43,11 @@ scripts/bootstrap-neural-tts.sh
 scripts/start-neural-tts.sh
 ```
 
+The optional setup uses third-party software and models, including Qwen3-TTS,
+Irodori-TTS, and mlx-audio. These components and model weights are installed or
+downloaded separately and are not bundled with Pomegranate. See
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for license information.
+
 ## Optional Codex Agent Mode
 
 Pomegranate stays sandboxed and connects to a Codex App Server running on localhost. Start it from a trusted workspace:
@@ -58,9 +63,15 @@ In Pomegranate Settings, choose `Pome brain`, enter the same WebSocket URL, and 
 
 Codex starts in a `read-only` sandbox with `on-request` approvals and the user as reviewer. Pomegranate shows approval cards before commands, file changes, or additional access are granted. Claude Code and Antigravity are represented in the provider model but are not connected in this first implementation.
 
-## Public Beta Notes
+## Release Notes
 
 Before publishing or cutting a release, read [docs/PUBLISHING.md](docs/PUBLISHING.md).
+
+## License
+
+Pomegranate is available under the [MIT License](LICENSE). Optional Neural TTS
+software and models remain subject to their respective licenses; see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Things Pomegranate Cannot Do
 
@@ -73,7 +84,7 @@ Pomegranate cannot:
 * explain every strange movement.
 * guarantee that every strange movement is intentional.
 
-At least not in beta v0.2.0.
+At least not in v1.0.0.
 
 ## Bug Reports
 

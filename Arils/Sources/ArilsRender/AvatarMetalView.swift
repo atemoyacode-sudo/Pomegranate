@@ -56,6 +56,7 @@ public final class AvatarMetalView: MTKView {
         super.init(frame: .zero, device: device)
 
         colorPixelFormat = .bgra8Unorm
+        depthStencilPixelFormat = .depth32Float
         clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         framebufferOnly = true
         enableSetNeedsDisplay = false

@@ -2404,6 +2404,23 @@ struct ArilBridgePersistenceTests {
         let legacy = Data(#"{"officialCharacterID":"pome"}"#.utf8)
         let decoded = try JSONDecoder().decode(SavedPetCharacter.self, from: legacy)
         #expect(decoded.arilsArchiveData == nil)
+        #expect(decoded.qualityArchiveData == nil)
         #expect(decoded.officialCharacterID == "pome")
+    }
+
+    @Test func savedPetCharacterRoundTripsQualityArchiveData() throws {
+        let payload = SavedPetCharacter(
+            document: nil,
+            imageData: nil,
+            officialCharacterID: nil,
+            officialExpression: nil,
+            arilsArchiveData: Data([1, 2]),
+            qualityArchiveData: Data([9, 8, 7])
+        )
+        let data = try JSONEncoder().encode(payload)
+        let decoded = try JSONDecoder().decode(SavedPetCharacter.self, from: data)
+        // Both archives survive independently; the pet prefers quality.
+        #expect(decoded.arilsArchiveData == Data([1, 2]))
+        #expect(decoded.qualityArchiveData == Data([9, 8, 7]))
     }
 }

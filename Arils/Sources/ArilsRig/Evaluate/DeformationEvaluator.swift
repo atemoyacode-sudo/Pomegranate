@@ -139,7 +139,7 @@ public struct DeformationEvaluator: Sendable {
                 let pivotImage = pivotInImage(pivot, part: part)
                 matrix = aboutPivot(pivotImage, scale(SIMD2(1 + gainX * dev, 1 + gainY * dev))) * matrix
 
-            case .perspectiveShift, .regionSway:
+            case .rotate3D, .perspectiveShift, .regionSway:
                 continue
             }
         }
@@ -211,7 +211,7 @@ public struct DeformationEvaluator: Sendable {
                     displacement.y += gain * dev * height * weight
                 }
 
-            case .translate, .rotate, .scale:
+            case .translate, .rotate, .rotate3D, .scale:
                 continue
             }
         }

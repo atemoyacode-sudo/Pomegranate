@@ -140,6 +140,7 @@ public enum BindingSynthesizer {
         ])
 
         return AvatarRig(
+            formatVersion: 1,
             imageWidth: plan.imageWidth,
             imageHeight: plan.imageHeight,
             parts: [
@@ -152,5 +153,48 @@ public enum BindingSynthesizer {
             parameters: StandardParameters.all,
             physics: physics
         )
+    }
+
+    /// Produces a v2 rig whose body/head meshes carry estimated depth and use
+    /// real yaw/pitch operations. Feature layers remain children of the head
+    /// and inherit those rotations.
+    public static func makeDepthRig(
+        plan: PartPlan,
+        depthMap: DepthMap,
+        depthScalePixels: Float? = nil
+    ) -> AvatarRig {
+        var rig = makeRig(plan: plan)
+        rig.formatVersion = AvatarRig.currentFormatVersion
+        let depthScalePixels = depthScalePixels ?? Float(plan.imageWidth)
+        for index in rig.parts.indices {
+            var part = rig.parts[index]
+            part.mesh.depths = part.mesh.vertices.map { vertex in
+                let u = vertex.x / Float(max(1, plan.imageWidth))
+                let v = vertex.y / Float(max(1, plan.imageHeight))
+                return depthMap.sample(u: u, v: v) * depthScalePixels
+            }
+            if part.kind == .head {
+                part.deformations.removeAll { operation in
+                    switch operation {
+                    case .perspectiveShift:
+                        return true
+                    case let .translate(parameter, _, _):
+                        return parameter == .angleX || parameter == .angleY
+                    default:
+                        return false
+                    }
+                }
+                part.deformations.insert(
+                    .rotate3D(parameter: .angleX, axis: .y, pivot: SIMD3(0.5, 0.98, 0), degreesPerUnit: 1),
+                    at: 1
+                )
+                part.deformations.insert(
+                    .rotate3D(parameter: .angleY, axis: .x, pivot: SIMD3(0.5, 0.98, 0), degreesPerUnit: -1),
+                    at: 2
+                )
+            }
+            rig.parts[index] = part
+        }
+        return rig
     }
 }

@@ -10,6 +10,9 @@ struct SavedPetCharacter: Codable {
     /// the floating pet renders through the Arils engine instead of
     /// `RiggedCharacterRenderer`. Optional so older saved pets keep decoding.
     var arilsArchiveData: Data?
+    /// Serialized Arils `QualityAvatarArchive` (front + side views). Preferred
+    /// over `arilsArchiveData` when present. Optional for the same reason.
+    var qualityArchiveData: Data?
 
     var image: NSImage? {
         guard let imageData else {
@@ -33,7 +36,12 @@ enum PetCharacterStore {
             .appendingPathComponent(fileName)
     }
 
-    static func save(image: NSImage, document: RigDocument, arilsArchiveData: Data? = nil) throws {
+    static func save(
+        image: NSImage,
+        document: RigDocument,
+        arilsArchiveData: Data? = nil,
+        qualityArchiveData: Data? = nil
+    ) throws {
         guard let imageData = image.tiffRepresentation else {
             throw CocoaError(.fileWriteUnknown)
         }
@@ -43,7 +51,8 @@ enum PetCharacterStore {
             imageData: imageData,
             officialCharacterID: nil,
             officialExpression: nil,
-            arilsArchiveData: arilsArchiveData
+            arilsArchiveData: arilsArchiveData,
+            qualityArchiveData: qualityArchiveData
         )
         try write(payload)
     }
@@ -54,7 +63,8 @@ enum PetCharacterStore {
             imageData: nil,
             officialCharacterID: officialCharacterID,
             officialExpression: expression,
-            arilsArchiveData: nil
+            arilsArchiveData: nil,
+            qualityArchiveData: nil
         )
         try write(payload)
     }

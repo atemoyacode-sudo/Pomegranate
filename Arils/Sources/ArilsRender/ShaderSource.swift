@@ -15,10 +15,19 @@ enum ShaderSource {
     #include <metal_stdlib>
     using namespace metal;
 
+    struct ArilsVertex {
+        float4 position;
+        float2 uv;
+        float2 padding;
+    };
+
     struct ArilsUniforms {
         float2 scale;
         float2 offset;
         float opacity;
+        float cameraDistance;
+        float depthRange;
+        float zBias;
     };
 
     struct ArilsVaryings {
@@ -28,13 +37,17 @@ enum ShaderSource {
 
     vertex ArilsVaryings arils_vertex(
         uint vertexID [[vertex_id]],
-        const device float4 *vertices [[buffer(0)]],
+        const device ArilsVertex *vertices [[buffer(0)]],
         constant ArilsUniforms &uniforms [[buffer(1)]]
     ) {
-        float4 packed = vertices[vertexID];
+        ArilsVertex packed = vertices[vertexID];
         ArilsVaryings out;
-        out.position = float4(packed.xy * uniforms.scale + uniforms.offset, 0.0, 1.0);
-        out.uv = packed.zw;
+        float perspective = uniforms.cameraDistance / max(1.0, uniforms.cameraDistance - packed.position.z);
+        float2 center = float2(-uniforms.offset.x / uniforms.scale.x, -uniforms.offset.y / uniforms.scale.y);
+        float2 projected = center + (packed.position.xy - center) * perspective;
+        float depth = clamp(0.5 - packed.position.z / uniforms.depthRange - uniforms.zBias, 0.0, 1.0);
+        out.position = float4(projected * uniforms.scale + uniforms.offset, depth, 1.0);
+        out.uv = packed.uv;
         return out;
     }
 
@@ -51,6 +64,27 @@ enum ShaderSource {
         // Textures are premultiplied; opacity scales all four channels so the
         // premultiplied blend (ONE, ONE_MINUS_SRC_ALPHA) stays consistent.
         return layerTexture.sample(linearSampler, in.uv) * uniforms.opacity;
+    }
+
+
+    fragment float4 arils_fragment_opaque(
+        ArilsVaryings in [[stage_in]],
+        texture2d<float> layerTexture [[texture(0)]],
+        constant ArilsUniforms &uniforms [[buffer(1)]]) {
+        constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_zero);
+        float4 color = layerTexture.sample(s, in.uv) * uniforms.opacity;
+        if (color.a < 0.5) discard_fragment();
+        return color;
+    }
+
+    fragment float4 arils_fragment_feather(
+        ArilsVaryings in [[stage_in]],
+        texture2d<float> layerTexture [[texture(0)]],
+        constant ArilsUniforms &uniforms [[buffer(1)]]) {
+        constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_zero);
+        float4 color = layerTexture.sample(s, in.uv) * uniforms.opacity;
+        if (color.a <= 0.001 || color.a >= 0.5) discard_fragment();
+        return color;
     }
     """
 }
