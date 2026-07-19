@@ -27,12 +27,19 @@ public struct DeformationEvaluator: Sendable {
     private let evaluationOrder: [Int]
     private let parentIndexByPart: [Int?]
     private let defaultsByParameter: [ParameterID: Float]
+    private let headPitchProfilesByPartID: [String: HeadPitchBoundaryProfile]
 
     public init(rig: AvatarRig) {
         self.rig = rig
         self.defaultsByParameter = Dictionary(
             rig.parameters.map { ($0.id, $0.defaultValue) },
             uniquingKeysWith: { first, _ in first }
+        )
+        self.headPitchProfilesByPartID = Dictionary(
+            uniqueKeysWithValues: rig.parts.compactMap { part in
+                guard part.kind == .head else { return nil }
+                return (part.id, HeadPitchBoundaryProfile(head: part, parts: rig.parts))
+            }
         )
 
         let indexByID = Dictionary(
@@ -122,6 +129,18 @@ public struct DeformationEvaluator: Sendable {
         for op in part.deformations {
             switch op {
             case let .translate(parameter, gainX, gainY):
+                // Automatic legacy rigs used a rigid angleY translation for a
+                // readable nod. Treat that one binding as a bounded warp so
+                // saved Standard/2D avatars keep their central motion without
+                // sliding the rectangular head crop across fixed hair/body.
+                if isBoundedHeadPitchTranslation(
+                    part: part,
+                    parameter: parameter,
+                    gainX: gainX,
+                    gainY: gainY
+                ) {
+                    continue
+                }
                 let dev = deviation(parameter, parameters)
                 guard dev != 0 else { continue }
                 matrix = translation(SIMD2(gainX * width * dev, gainY * height * dev)) * matrix
@@ -166,6 +185,21 @@ public struct DeformationEvaluator: Sendable {
         var displacement = SIMD2<Float>.zero
         for op in part.deformations {
             switch op {
+            case let .translate(parameter, gainX, gainY):
+                guard isBoundedHeadPitchTranslation(
+                    part: part,
+                    parameter: parameter,
+                    gainX: gainX,
+                    gainY: gainY
+                ),
+                let profile = headPitchProfilesByPartID[part.id]
+                else { continue }
+                let dev = deviation(parameter, parameters)
+                guard dev != 0 else { continue }
+                let pivotY = Float(part.rect.minY) + part.pivot.y * height
+                let weight = profile.legacyWeight(at: point, pivotY: pivotY)
+                displacement.y += gainY * height * dev * weight
+
             case let .perspectiveShift(parameterX, parameterY, strength):
                 let turnX = Interpolation.clamp(deviation(parameterX, parameters) / 30, -1...1)
                 let turnY = Interpolation.clamp(deviation(parameterY, parameters) / 30, -1...1)
@@ -211,11 +245,24 @@ public struct DeformationEvaluator: Sendable {
                     displacement.y += gain * dev * height * weight
                 }
 
-            case .translate, .rotate, .rotate3D, .scale:
+            case .rotate, .rotate3D, .scale:
                 continue
             }
         }
         return displacement
+    }
+
+    private func isBoundedHeadPitchTranslation(
+        part: AvatarPart,
+        parameter: ParameterID,
+        gainX: Float,
+        gainY: Float
+    ) -> Bool {
+        part.kind == .head
+            && parameter == .angleY
+            && abs(gainX) < 0.000_001
+            && gainY != 0
+            && headPitchProfilesByPartID[part.id] != nil
     }
 
     // MARK: - Matrix helpers

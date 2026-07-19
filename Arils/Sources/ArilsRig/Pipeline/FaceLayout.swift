@@ -60,7 +60,7 @@ public struct CompositeFaceEstimator: FaceLayoutEstimating {
     public var estimators: [any FaceLayoutEstimating]
     public var minimumConfidence: Float
 
-    public init(estimators: [any FaceLayoutEstimating], minimumConfidence: Float = 0.05) {
+    public init(estimators: [any FaceLayoutEstimating], minimumConfidence: Float = 0.2) {
         self.estimators = estimators
         self.minimumConfidence = minimumConfidence
     }

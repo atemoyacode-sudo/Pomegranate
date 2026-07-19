@@ -16,6 +16,7 @@ build/
 .venv/
 venv/
 .pomegranate-tts/
+.pomegranate-lama/
 __pycache__/
 *.py[cod]
 
@@ -36,3 +37,8 @@ AGENTS.md
 temporary.md
 xcuserdata/
 *.xcuserstate
+
+# Local Arils training data and generated models
+Arils_Dataset/
+yolo11n.pt
+yolo11n-cls.pt

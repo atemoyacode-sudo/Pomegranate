@@ -15,10 +15,23 @@ public struct PartPlan: Sendable, Equatable {
     public var eyeRightRect: CGRect
     public var mouthRect: CGRect
     /// Height of the band above the neck line that the body layer keeps as
-    /// smeared "collar" fill, so small head motions never reveal a hole.
+    /// low-frequency collar fill, so small head motions never reveal a hole.
     public var collarHeight: CGFloat
 
     public var neckY: CGFloat { headRect.maxY }
+
+    /// Original-image band that bridges the moving head and fixed body. Keeping
+    /// this visible source patch separate from synthesized underpaint prevents a
+    /// rectangular repair color from showing through long hair at the neck cut.
+    public var neckSeamRect: CGRect {
+        let halfHeight = max(12, min(40, headRect.height * 0.11))
+        return CGRect(
+            x: headRect.minX,
+            y: neckY - halfHeight,
+            width: headRect.width,
+            height: halfHeight * 2
+        ).intersection(CGRect(x: 0, y: 0, width: imageWidth, height: imageHeight))
+    }
 }
 
 public enum PartPlanner {

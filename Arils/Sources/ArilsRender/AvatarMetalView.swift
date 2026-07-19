@@ -151,7 +151,9 @@ public final class AvatarMetalView: MTKView {
         }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow],
+            // Floating pet panels deliberately do not steal key-window focus.
+            // Keep gaze/petting hover active there as well as in the editor.
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways],
             owner: self,
             userInfo: nil
         )

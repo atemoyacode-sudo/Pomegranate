@@ -4,6 +4,8 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct ImageRiggingView: View {
+    private static let qualityReferenceHelp = "Recommended: use a second full-body reference showing the same character turned about 60° to the left or right (a three-quarter view). Keep the pose, expression, framing, and scale as close to the front image as possible."
+
     let core: HesitateCore
     let trilobite: TrilobiteEngine
     let palette: PomegranatePalette
@@ -26,6 +28,10 @@ struct ImageRiggingView: View {
     @State private var isQualityAutoTurnOn = true
     @State private var arilsCandidates: [RiggingSubjectCandidate] = []
     @State private var isArilsCandidateSelectionPresented = false
+    @State private var isFaceAlignmentPresented = false
+    @State private var faceLayoutProposal: FaceLayoutProposal?
+    @State private var pendingArilsCandidate: RiggingSubjectCandidate?
+    @State private var arilsFaceLayout: FaceLayout?
     /// The candidate (if any) used to build the current Standard Arils rig
     /// from `image`, reused so the Quality front view separates the same
     /// character out of a multi-subject image.
@@ -77,6 +83,28 @@ struct ImageRiggingView: View {
                 buildArilsPreview(selecting: candidate)
             }
         }
+        .sheet(isPresented: $isFaceAlignmentPresented) {
+            if let image, let proposal = faceLayoutProposal {
+                ArilsFaceAlignmentSheet(
+                    image: image,
+                    proposal: proposal,
+                    initialLayout: arilsFaceLayout,
+                    build: { correctedLayout in
+                        isFaceAlignmentPresented = false
+                        arilsFaceLayout = correctedLayout
+                        buildConfirmedArilsPreview(
+                            selecting: pendingArilsCandidate,
+                            faceLayout: correctedLayout
+                        )
+                    },
+                    cancel: {
+                        isFaceAlignmentPresented = false
+                        pendingArilsCandidate = nil
+                        statusText = "Arils face alignment was cancelled."
+                    }
+                )
+            }
+        }
         .sheet(isPresented: $isQualityFrontCandidateSelectionPresented) {
             ArilsCandidateSelectionSheet(image: image, candidates: qualityFrontCandidates) { candidate in
                 isQualityFrontCandidateSelectionPresented = false
@@ -113,19 +141,41 @@ struct ImageRiggingView: View {
                             Toggle("Auto", isOn: $isQualityAutoTurnOn)
                                 .toggleStyle(.checkbox)
                                 .font(.caption)
-                                .help("視線ターゲット(ホバー)に合わせて自動で振り向く")
+                                .help(
+                                    arilsPreviewMode == .quality3D
+                                        ? "視線ターゲット(ホバー)に合わせて左右・上下を自動で向く"
+                                        : "視線ターゲット(ホバー)に合わせて左右を自動で向く"
+                                )
                                 .onChange(of: isQualityAutoTurnOn) { _, isOn in
                                     qualityEngine.automaticTurn = isOn
                                 }
-                            Text("View")
-                                .font(.caption)
-                            Slider(
-                                value: Binding(
-                                    get: { Double(qualityEngine.viewTurn) },
-                                    set: { qualityEngine.viewTurn = Float($0) }
-                                ),
-                                in: -1...1
-                            )
+                            VStack(spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text("左右")
+                                        .frame(width: 28, alignment: .trailing)
+                                    Slider(
+                                        value: Binding(
+                                            get: { Double(qualityEngine.viewTurn) },
+                                            set: { qualityEngine.viewTurn = Float($0) }
+                                        ),
+                                        in: -1...1
+                                    )
+                                }
+                                if arilsPreviewMode == .quality3D {
+                                    HStack(spacing: 6) {
+                                        Text("上下")
+                                            .frame(width: 28, alignment: .trailing)
+                                        Slider(
+                                            value: Binding(
+                                                get: { Double(qualityEngine.viewPitch) },
+                                                set: { qualityEngine.viewPitch = Float($0) }
+                                            ),
+                                            in: -1...1
+                                        )
+                                    }
+                                }
+                            }
+                            .font(.caption)
                             .frame(maxWidth: 180)
                             .disabled(isQualityAutoTurnOn)
                         }
@@ -235,21 +285,38 @@ struct ImageRiggingView: View {
                     : "Auto-rig with the Arils engine and preview (hover: gaze, drag the head: pet)")
 
                 Button {
+                    pendingArilsCandidate = arilsSelectedCandidate
+                    isFaceAlignmentPresented = true
+                } label: {
+                    Label("Adjust Face", systemImage: "face.dashed")
+                }
+                .disabled(image == nil || faceLayoutProposal == nil || isArilsRigging)
+                .help("Review and correct the head, eye, and mouth positions")
+
+                Button {
                     isQualitySideImporterPresented = true
                 } label: {
                     Label("Add Quality View", systemImage: "rectangle.on.rectangle")
                 }
                 .disabled(image == nil || isArilsRigging)
-                .help("Add a profile reference used by both 2D Quality and 3D Quality")
+                .help(Self.qualityReferenceHelp)
 
                 Picker("Arils mode", selection: $arilsPreviewMode) {
                     Text("Standard").tag(ArilsPreviewMode.standard)
-                    Text("2D Quality").tag(ArilsPreviewMode.quality2D)
-                    Text("3D Quality").tag(ArilsPreviewMode.quality3D)
+                    Text("2D Quality")
+                        .help(Self.qualityReferenceHelp)
+                        .tag(ArilsPreviewMode.quality2D)
+                    Text("3D Quality")
+                        .help(Self.qualityReferenceHelp)
+                        .tag(ArilsPreviewMode.quality3D)
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
                 .frame(width: 310)
+                // The segmented picker is backed by one native control, so
+                // keep the same help on the control as a reliable fallback in
+                // addition to the per-Quality segment annotations above.
+                .help(Self.qualityReferenceHelp)
                 .onChange(of: arilsPreviewMode) { _, mode in
                     selectArilsPreviewMode(mode)
                 }
@@ -503,11 +570,15 @@ struct ImageRiggingView: View {
         isArilsPreviewOn = false
         arilsCandidates = []
         arilsSelectedCandidate = nil
+        arilsFaceLayout = nil
+        faceLayoutProposal = nil
+        pendingArilsCandidate = nil
         qualityAssessment = nil
         qualitySideImage = nil
         qualitySideCandidate = nil
         qualitySideCandidates = []
         qualityFrontCandidates = []
+        isQualityAutoTurnOn = true
         statusText = "Starter rig created."
     }
 
@@ -557,21 +628,58 @@ struct ImageRiggingView: View {
         // Remembered so a later Quality build separates the same character
         // out of this (possibly multi-subject) front image.
         arilsSelectedCandidate = candidate
+        pendingArilsCandidate = candidate
         isArilsRigging = true
-        statusText = candidate == nil ? "Arils auto-rigging…" : "Separating the selected character…"
+        statusText = candidate == nil ? "Finding the face for review…" : "Finding the selected character's face…"
         Task { @MainActor in
             defer { isArilsRigging = false }
             do {
                 let pipeline = AutoRigPipeline()
-                let avatar: RiggedAvatar
-                if let candidate {
-                    avatar = try await pipeline.makeAvatar(from: cgImage, selecting: candidate)
-                } else {
-                    avatar = try await pipeline.makeAvatar(from: cgImage)
-                }
+                faceLayoutProposal = try await pipeline.faceLayoutProposal(
+                    from: cgImage,
+                    selecting: candidate
+                )
+                isFaceAlignmentPresented = true
+                statusText = faceLayoutProposal?.review.requiresReview == true
+                    ? "Face detection is uncertain. Check and correct the markers."
+                    : "Check the face markers before rigging."
+            } catch {
+                statusText = "Arils rigging failed: \(error)"
+            }
+        }
+    }
+
+    private func buildConfirmedArilsPreview(
+        selecting candidate: RiggingSubjectCandidate?,
+        faceLayout: FaceLayout
+    ) {
+        guard let image,
+              let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            statusText = "Import an image before building an Arils rig."
+            return
+        }
+        arilsSelectedCandidate = candidate
+        isArilsRigging = true
+        statusText = LaMaInpaintingSettingsStore.isEnabled
+            ? "Building Arils and applying LaMa underpaint…"
+            : "Building Arils from the confirmed face layout…"
+        Task { @MainActor in
+            defer { isArilsRigging = false }
+            do {
+                let (pipeline, laMaClient) = makeArchiveRiggingPipeline()
+                let avatar = try await pipeline.makeAvatar(
+                    from: cgImage,
+                    selecting: candidate,
+                    faceLayout: faceLayout
+                )
                 arilsEngine = CharacterEngine(avatar: avatar)
+                arilsPreviewMode = .standard
                 isArilsPreviewOn = true
-                statusText = "Arils preview. Save Pet keeps this engine."
+                pendingArilsCandidate = nil
+                statusText = completedRiggingStatus(
+                    base: "Arils preview. Save Pet keeps the corrected face alignment.",
+                    laMaClient: laMaClient
+                )
             } catch {
                 statusText = "Arils rigging failed: \(error)"
             }
@@ -713,29 +821,58 @@ struct ImageRiggingView: View {
         }
         isQualityAssessmentPresented = false
         isArilsRigging = true
-        statusText = "Building Arils-2D-Quality…"
+        statusText = LaMaInpaintingSettingsStore.isEnabled
+            ? "Building Arils-2D-Quality and applying LaMa underpaint…"
+            : "Building Arils-2D-Quality…"
         Task { @MainActor in
             defer { isArilsRigging = false }
             do {
-                let archive = try await AutoRigPipeline().makeQualityArchive(
+                let (pipeline, laMaClient) = makeArchiveRiggingPipeline()
+                let archive = try await pipeline.makeQualityArchive(
                     front: frontCG,
                     side: sideCG,
                     sideDirection: qualitySideDirection,
                     sideFileName: qualitySideFileName,
                     frontCandidate: arilsSelectedCandidate,
-                    sideCandidate: qualitySideCandidate
+                    sideCandidate: qualitySideCandidate,
+                    frontFaceLayout: arilsFaceLayout
                 )
-                qualityEngine = try QualityCharacterEngine(archive: archive)
+                let engine = try QualityCharacterEngine(archive: archive)
+                engine.automaticTurn = isQualityAutoTurnOn
+                qualityEngine = engine
                 arilsPreviewMode = .quality3D
                 qualityEngine?.hybrid3DEnabled = true
                 isArilsPreviewOn = true
-                statusText = archive.assessment.warnings.isEmpty
+                let baseStatus = archive.assessment.warnings.isEmpty
                     ? "Arils-2D-Quality preview is ready."
                     : "Arils-2D-Quality preview is ready with reference warnings."
+                statusText = completedRiggingStatus(base: baseStatus, laMaClient: laMaClient)
             } catch {
                 statusText = "Arils-2D-Quality build failed: \(error)"
             }
         }
+    }
+
+    /// LaMa is archive-build-only and opt-in. Candidate discovery and face
+    /// review stay deterministic and never wait for the optional service.
+    private func makeArchiveRiggingPipeline() -> (AutoRigPipeline, LaMaInpaintingClient?) {
+        guard LaMaInpaintingSettingsStore.isEnabled else {
+            return (AutoRigPipeline(), nil)
+        }
+        let client = LaMaInpaintingClient()
+        return (AutoRigPipeline(occlusionInpainter: client), client)
+    }
+
+    private func completedRiggingStatus(
+        base: String,
+        laMaClient: LaMaInpaintingClient?
+    ) -> String {
+        guard let report = laMaClient?.report, report.attempts > 0 else { return base }
+        if report.usedFallback {
+            let reason = report.lastFailure.map { " (\($0))" } ?? ""
+            return "\(base) LaMa was unavailable for \(report.failures) view(s), so standard repair was used\(reason)."
+        }
+        return "\(base) LaMa underpaint was applied."
     }
 
     private func selectArilsPreviewMode(_ mode: ArilsPreviewMode) {
@@ -829,6 +966,323 @@ struct ImageRiggingView: View {
         } catch {
             statusText = "Pet save failed: \(error.localizedDescription)"
         }
+    }
+}
+
+private struct ArilsFaceAlignmentSheet: View {
+    private enum Feature: String, CaseIterable, Identifiable {
+        case head = "Head / neck"
+        case leftEye = "Left eye"
+        case rightEye = "Right eye"
+        case mouth = "Mouth"
+
+        var id: Self { self }
+        var color: Color {
+            switch self {
+            case .head: .cyan
+            case .leftEye: .green
+            case .rightEye: .blue
+            case .mouth: .pink
+            }
+        }
+    }
+
+    let image: NSImage
+    let proposal: FaceLayoutProposal
+    let build: (FaceLayout) -> Void
+    let cancel: () -> Void
+
+    private let pixelSize: CGSize
+    @State private var layout: FaceLayout
+    @State private var selectedFeature: Feature = .head
+
+    init(
+        image: NSImage,
+        proposal: FaceLayoutProposal,
+        initialLayout: FaceLayout?,
+        build: @escaping (FaceLayout) -> Void,
+        cancel: @escaping () -> Void
+    ) {
+        self.image = image
+        self.proposal = proposal
+        self.build = build
+        self.cancel = cancel
+        if let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            pixelSize = CGSize(width: cgImage.width, height: cgImage.height)
+        } else {
+            pixelSize = image.size
+        }
+        _layout = State(initialValue: initialLayout ?? proposal.layout)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Check face alignment")
+                .font(.title2.weight(.semibold))
+            Text("Drag each marker on the image. Use the sliders to correct its size. The cyan bottom edge is the neck cut used to move the head.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+
+            HStack(alignment: .top, spacing: 18) {
+                GeometryReader { geometry in
+                    let transform = FaceAspectFitTransform(imageSize: pixelSize, canvasSize: geometry.size)
+                    ZStack(alignment: .topLeading) {
+                        Image(nsImage: image)
+                            .resizable()
+                            .frame(width: transform.contentRect.width, height: transform.contentRect.height)
+                            .position(x: transform.contentRect.midX, y: transform.contentRect.midY)
+
+                        ForEach(Feature.allCases) { feature in
+                            FaceAlignmentMarker(
+                                rect: rectBinding(for: feature),
+                                imageBounds: CGRect(origin: .zero, size: pixelSize),
+                                transform: transform,
+                                color: feature.color,
+                                isSelected: selectedFeature == feature,
+                                label: feature.rawValue,
+                                select: { selectedFeature = feature }
+                            )
+                        }
+                    }
+                    .clipped()
+                }
+                .frame(minWidth: 500, minHeight: 500)
+                .background(.black.opacity(0.16), in: RoundedRectangle(cornerRadius: 12))
+
+                VStack(alignment: .leading, spacing: 12) {
+                    Picker("Marker", selection: $selectedFeature) {
+                        ForEach(Feature.allCases) { feature in
+                            Text(feature.rawValue).tag(feature)
+                        }
+                    }
+
+                    coordinateSlider("X", component: .x)
+                    coordinateSlider("Y", component: .y)
+                    coordinateSlider("Width", component: .width)
+                    coordinateSlider("Height", component: .height)
+
+                    Divider()
+                    Label(
+                        "Automatic confidence: \(Int((proposal.review.confidence * 100).rounded()))%",
+                        systemImage: proposal.review.requiresReview
+                            ? "exclamationmark.triangle.fill"
+                            : "checkmark.circle.fill"
+                    )
+                    .foregroundStyle(proposal.review.requiresReview ? .orange : .green)
+
+                    if proposal.review.issues.isEmpty {
+                        Text("No geometric warning was found. Visual confirmation is still recommended.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(proposal.review.issues, id: \.self) { issue in
+                            Text("• \(message(for: issue))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Spacer()
+                    Button("Reset to automatic") {
+                        layout = proposal.layout
+                    }
+                }
+                .frame(width: 270)
+            }
+
+            HStack {
+                if !layoutIsValid {
+                    Label("Put both eyes and the mouth inside the head, with the mouth below the eyes.", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+                Spacer()
+                Button("Cancel", action: cancel)
+                Button("Build with this alignment") { build(layout) }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!layoutIsValid)
+            }
+        }
+        .padding(24)
+        .frame(width: 860, height: 680)
+    }
+
+    private enum RectComponent { case x, y, width, height }
+
+    private func coordinateSlider(_ label: String, component: RectComponent) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label)
+                .font(.caption)
+            Slider(value: normalizedBinding(component), in: 0...1)
+        }
+    }
+
+    private func normalizedBinding(_ component: RectComponent) -> Binding<Double> {
+        Binding(
+            get: {
+                let rect = rect(for: selectedFeature)
+                return switch component {
+                case .x: Double(rect.minX / max(1, pixelSize.width))
+                case .y: Double(rect.minY / max(1, pixelSize.height))
+                case .width: Double(rect.width / max(1, pixelSize.width))
+                case .height: Double(rect.height / max(1, pixelSize.height))
+                }
+            },
+            set: { value in
+                var rect = rect(for: selectedFeature)
+                switch component {
+                case .x: rect.origin.x = value * pixelSize.width
+                case .y: rect.origin.y = value * pixelSize.height
+                case .width: rect.size.width = max(2, value * pixelSize.width)
+                case .height: rect.size.height = max(2, value * pixelSize.height)
+                }
+                setRect(rect.clamped(to: CGRect(origin: .zero, size: pixelSize)), for: selectedFeature)
+            }
+        )
+    }
+
+    private func rectBinding(for feature: Feature) -> Binding<CGRect> {
+        Binding(
+            get: { rect(for: feature) },
+            set: { setRect($0, for: feature) }
+        )
+    }
+
+    private func rect(for feature: Feature) -> CGRect {
+        switch feature {
+        case .head: layout.headRect
+        case .leftEye: layout.eyeLeftRect
+        case .rightEye: layout.eyeRightRect
+        case .mouth: layout.mouthRect
+        }
+    }
+
+    private func setRect(_ rect: CGRect, for feature: Feature) {
+        switch feature {
+        case .head: layout.headRect = rect
+        case .leftEye: layout.eyeLeftRect = rect
+        case .rightEye: layout.eyeRightRect = rect
+        case .mouth: layout.mouthRect = rect
+        }
+    }
+
+    private var layoutIsValid: Bool {
+        let bounds = CGRect(origin: .zero, size: pixelSize)
+        let rects = [layout.headRect, layout.eyeLeftRect, layout.eyeRightRect, layout.mouthRect]
+        guard rects.allSatisfy({ $0.isFinitePositive && bounds.contains($0) }) else { return false }
+        let head = layout.headRect
+        let leftCenter = CGPoint(x: layout.eyeLeftRect.midX, y: layout.eyeLeftRect.midY)
+        let rightCenter = CGPoint(x: layout.eyeRightRect.midX, y: layout.eyeRightRect.midY)
+        let mouthCenter = CGPoint(x: layout.mouthRect.midX, y: layout.mouthRect.midY)
+        return head.contains(leftCenter)
+            && head.contains(rightCenter)
+            && head.contains(mouthCenter)
+            && leftCenter.x < rightCenter.x
+            && mouthCenter.y > (leftCenter.y + rightCenter.y) / 2
+    }
+
+    private func message(for issue: FaceLayoutReviewIssue) -> String {
+        switch issue {
+        case .lowEstimatorConfidence: "Facial features were weak in the source image."
+        case .headExtendsTooLow: "The detected head may extend into the torso."
+        case .headIsTooLarge: "Hair or clothing may have been included in the head."
+        case .eyesOutsideHead: "One or both eyes are outside the detected head."
+        case .eyesMisaligned: "The eyes have an unusual vertical offset."
+        case .eyesTooCloseOrFar: "The eye spacing looks unusual for this head."
+        case .mouthOutsideHead: "The mouth is outside the detected head."
+        case .mouthNotBelowEyes: "The mouth was not found below the eyes."
+        case .mouthFarFromFaceAxis: "The mouth is far from the center between the eyes."
+        }
+    }
+}
+
+private struct FaceAspectFitTransform {
+    let imageSize: CGSize
+    let canvasSize: CGSize
+
+    var contentRect: CGRect {
+        let scale = min(
+            canvasSize.width / max(1, imageSize.width),
+            canvasSize.height / max(1, imageSize.height)
+        )
+        let size = CGSize(width: imageSize.width * scale, height: imageSize.height * scale)
+        return CGRect(
+            x: (canvasSize.width - size.width) / 2,
+            y: (canvasSize.height - size.height) / 2,
+            width: size.width,
+            height: size.height
+        )
+    }
+
+    func displayRect(for imageRect: CGRect) -> CGRect {
+        let content = contentRect
+        return CGRect(
+            x: content.minX + imageRect.minX / max(1, imageSize.width) * content.width,
+            y: content.minY + imageRect.minY / max(1, imageSize.height) * content.height,
+            width: imageRect.width / max(1, imageSize.width) * content.width,
+            height: imageRect.height / max(1, imageSize.height) * content.height
+        )
+    }
+}
+
+private struct FaceAlignmentMarker: View {
+    @Binding var rect: CGRect
+    let imageBounds: CGRect
+    let transform: FaceAspectFitTransform
+    let color: Color
+    let isSelected: Bool
+    let label: String
+    let select: () -> Void
+
+    @State private var dragStart: CGRect?
+
+    var body: some View {
+        let displayRect = transform.displayRect(for: rect)
+        RoundedRectangle(cornerRadius: 5)
+            .fill(color.opacity(isSelected ? 0.20 : 0.09))
+            .overlay(RoundedRectangle(cornerRadius: 5).stroke(color, lineWidth: isSelected ? 3 : 2))
+            .overlay(alignment: .topLeading) {
+                Text(label)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 4)
+                    .background(color.opacity(0.85), in: Capsule())
+                    .offset(y: -16)
+            }
+            .frame(width: max(12, displayRect.width), height: max(12, displayRect.height))
+            .position(x: displayRect.midX, y: displayRect.midY)
+            .contentShape(Rectangle())
+            .onTapGesture(perform: select)
+            .gesture(
+                DragGesture(minimumDistance: 1)
+                    .onChanged { value in
+                        select()
+                        let start = dragStart ?? rect
+                        if dragStart == nil { dragStart = rect }
+                        let content = transform.contentRect
+                        var moved = start
+                        moved.origin.x += value.translation.width / max(1, content.width) * imageBounds.width
+                        moved.origin.y += value.translation.height / max(1, content.height) * imageBounds.height
+                        rect = moved.clamped(to: imageBounds)
+                    }
+                    .onEnded { _ in dragStart = nil }
+            )
+            .accessibilityLabel(label)
+    }
+}
+
+private extension CGRect {
+    var isFinitePositive: Bool {
+        minX.isFinite && minY.isFinite && width.isFinite && height.isFinite && width >= 2 && height >= 2
+    }
+
+    func clamped(to bounds: CGRect) -> CGRect {
+        var result = standardized
+        result.size.width = min(max(2, result.width), bounds.width)
+        result.size.height = min(max(2, result.height), bounds.height)
+        result.origin.x = min(max(bounds.minX, result.minX), bounds.maxX - result.width)
+        result.origin.y = min(max(bounds.minY, result.minY), bounds.maxY - result.height)
+        return result
     }
 }
 

@@ -16,10 +16,17 @@ struct PomegranateSettingsView: View {
     @State private var agentPreferences = PomeAgentPreferenceStore.current
     @State private var ollamaPrompt = ""
     @State private var isCodexDisclosurePresented = false
+    @State private var isCheckingLaMa = false
+    @State private var laMaStatusText: String?
+    @State private var showLaMaSetupGuidance = false
     @AppStorage("Pomegranate.AppearanceMode")
     private var appearance: AppearanceMode = .system
     @AppStorage("Pomegranate.Agent.CodexDisclosureAccepted.v1")
     private var hasAcceptedCodexDisclosure = false
+    @AppStorage(PetEvasionSettingsStore.enabledKey)
+    private var isPetEvasionEnabled = PetEvasionSettingsStore.defaultEnabled
+    @AppStorage(LaMaInpaintingSettingsStore.enabledKey)
+    private var isLaMaInpaintingEnabled = LaMaInpaintingSettingsStore.defaultEnabled
 
     var body: some View {
         TabView {
@@ -55,6 +62,13 @@ struct PomegranateSettingsView: View {
         .onChange(of: agentPreferences) {
             PomeAgentPreferenceStore.current = agentPreferences
         }
+        .onChange(of: isPetEvasionEnabled) {
+            PomegranatePetController.shared.setEvasionEnabled(isPetEvasionEnabled)
+        }
+        .onChange(of: isLaMaInpaintingEnabled) {
+            laMaStatusText = nil
+            showLaMaSetupGuidance = false
+        }
     }
 
     // MARK: - General
@@ -66,9 +80,103 @@ struct PomegranateSettingsView: View {
                     Text(mode.label).tag(mode)
                 }
             }
+
+            Section {
+                Toggle(isOn: $isPetEvasionEnabled) {
+                    HStack(spacing: 7) {
+                        Text("Pet Evasion")
+                        Text("BETA")
+                            .font(.caption2.monospaced().weight(.bold))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(.orange.opacity(0.12), in: Capsule())
+                    }
+                }
+            } footer: {
+                Text("When another app covers the pet, it can move aside as your pointer approaches. Off by default while this behavior is in beta.")
+            }
+
+            Section {
+                Toggle(isOn: $isLaMaInpaintingEnabled) {
+                    HStack(spacing: 7) {
+                        Text("LaMa Underpaint")
+                        Text("BETA")
+                            .font(.caption2.monospaced().weight(.bold))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(.orange.opacity(0.12), in: Capsule())
+                    }
+                }
+
+                if isLaMaInpaintingEnabled {
+                    HStack {
+                        Button("Check local service") {
+                            checkLaMaAvailability()
+                        }
+                        .disabled(isCheckingLaMa)
+
+                        if isCheckingLaMa {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+                        if let laMaStatusText {
+                            Text(laMaStatusText)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if showLaMaSetupGuidance {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("The local helper may not be installed or running.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text("If it is not installed, run this from the repository root:")
+                                .font(.caption)
+                            Text(LaMaInpaintingSetupGuidance.bootstrapCommand)
+                                .font(.caption.monospaced())
+                                .textSelection(.enabled)
+                            Text("Then start the local service:")
+                                .font(.caption)
+                            Text(LaMaInpaintingSetupGuidance.startCommand)
+                                .font(.caption.monospaced())
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+            } footer: {
+                Text("Uses the optional LaMa helper only while a new Arils avatar is built. It is off by default, sends images only to 127.0.0.1, and falls back to the standard repair if the helper is unavailable.")
+            }
         }
         .formStyle(.grouped)
-        .frame(height: 140)
+        .frame(height: 390)
+    }
+
+    private func checkLaMaAvailability() {
+        isCheckingLaMa = true
+        laMaStatusText = nil
+        showLaMaSetupGuidance = false
+        Task { @MainActor in
+            defer { isCheckingLaMa = false }
+            do {
+                let status = try await LaMaInpaintingClient().availability()
+                switch status {
+                case "ready":
+                    laMaStatusText = "Ready"
+                case "loading":
+                    laMaStatusText = "Loading model…"
+                default:
+                    laMaStatusText = "Service online; model loads on first use"
+                }
+            } catch {
+                laMaStatusText = LaMaInpaintingSetupGuidance.unavailableStatus(
+                    errorDescription: error.localizedDescription
+                )
+                showLaMaSetupGuidance = true
+            }
+        }
     }
 
     // MARK: - Input

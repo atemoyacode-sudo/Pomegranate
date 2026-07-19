@@ -59,7 +59,11 @@ enum ShaderSource {
         constexpr sampler linearSampler(
             mag_filter::linear,
             min_filter::linear,
-            address::clamp_to_zero
+            // The transparent side gutters make edge clamping safe during
+            // yaw. Vertically, sampling outside the head must become zero;
+            // repeating its feathered neck row produces a horizontal seam.
+            s_address::clamp_to_edge,
+            t_address::clamp_to_zero
         );
         // Textures are premultiplied; opacity scales all four channels so the
         // premultiplied blend (ONE, ONE_MINUS_SRC_ALPHA) stays consistent.
@@ -71,7 +75,12 @@ enum ShaderSource {
         ArilsVaryings in [[stage_in]],
         texture2d<float> layerTexture [[texture(0)]],
         constant ArilsUniforms &uniforms [[buffer(1)]]) {
-        constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_zero);
+        constexpr sampler s(
+            mag_filter::linear,
+            min_filter::linear,
+            s_address::clamp_to_edge,
+            t_address::clamp_to_zero
+        );
         float4 color = layerTexture.sample(s, in.uv) * uniforms.opacity;
         if (color.a < 0.5) discard_fragment();
         return color;
@@ -81,7 +90,12 @@ enum ShaderSource {
         ArilsVaryings in [[stage_in]],
         texture2d<float> layerTexture [[texture(0)]],
         constant ArilsUniforms &uniforms [[buffer(1)]]) {
-        constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_zero);
+        constexpr sampler s(
+            mag_filter::linear,
+            min_filter::linear,
+            s_address::clamp_to_edge,
+            t_address::clamp_to_zero
+        );
         float4 color = layerTexture.sample(s, in.uv) * uniforms.opacity;
         if (color.a <= 0.001 || color.a >= 0.5) discard_fragment();
         return color;

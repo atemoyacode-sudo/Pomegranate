@@ -236,6 +236,41 @@ struct CherryConnection {
         parameters.mouthSlant += touched ? 0.28 : sin(time * 0.5) * 0.18
         parameters.browLift += touched ? 4.0 : 0.12
         parameters.cheekWarmth = max(parameters.cheekWarmth, touched ? 0.72 : 0.3)
+
+        if let cue = context.evasionCue {
+            applyEvasionCue(cue, to: &parameters)
+        }
+    }
+
+    private func applyEvasionCue(_ cue: EvasionMotionCue, to parameters: inout MotionParameters) {
+        let age = max(0, cue.elapsed)
+        switch cue.bodyCue {
+        case .startledHop:
+            let envelope = exp(-age * 2.8)
+            parameters.bodyLift -= abs(sin(age * 10.5)) * 8.0 * envelope
+            parameters.headBob -= abs(sin(age * 9.2)) * 3.5 * envelope
+            parameters.eyeScale = max(parameters.eyeScale, 1.10)
+            parameters.browLift += 3.0 * envelope
+        case .bow:
+            let bowProgress = min(1, age / 0.7)
+            parameters.headBob += sin(bowProgress * .pi) * 5.0
+            parameters.headTilt *= 0.72
+        case .none:
+            break
+        case .displeased:
+            parameters.browLift -= 3.2
+            parameters.mouthSlant -= 0.24
+            parameters.headTilt += 2.2
+        case .stabilized:
+            parameters.bodyLift *= 0.24
+            parameters.headBob *= 0.30
+            parameters.headTilt *= 0.42
+        }
+
+        if let gazeTarget = cue.gazeTarget {
+            parameters.gazeX = lerp(parameters.gazeX, Double(gazeTarget.x), 0.78)
+            parameters.gazeY = lerp(parameters.gazeY, Double(gazeTarget.y), 0.78)
+        }
     }
 
     // MARK: - Blinking

@@ -11,8 +11,11 @@ struct VoiceSelectionView: View {
     @State private var selectedPreset: PetVoicePreset
     @State private var speakingRate: Double
     @State private var customPersonality: String
+    @State private var selectedEvasionStyle: EvasionStyle
     @State private var preview = VoicePreviewController()
     @State private var hasUnsavedChanges = false
+    @State private var personalityWasEdited = false
+    @State private var evasionStyleWasEdited = false
 
     init(
         officialCharacterID: String?,
@@ -33,6 +36,7 @@ struct VoiceSelectionView: View {
             initialValue: PetVoiceSelectionStore.speakingRate(for: officialCharacterID)
         )
         _customPersonality = State(initialValue: PetPersonalityStore.customPersonality)
+        _selectedEvasionStyle = State(initialValue: PetEvasionStyleStore.importedStyle)
     }
 
     var body: some View {
@@ -64,7 +68,7 @@ struct VoiceSelectionView: View {
             .padding(.horizontal, 28)
             .padding(.bottom, 28)
         }
-        .frame(width: 820, height: officialCharacterID == nil ? 730 : 630)
+        .frame(width: 820, height: officialCharacterID == nil ? 780 : 630)
         .foregroundStyle(palette.primaryText)
         .background(voiceBackground)
         .onChange(of: selectedPreset) {
@@ -78,6 +82,12 @@ struct VoiceSelectionView: View {
         .onChange(of: customPersonality) {
             guard officialCharacterID == nil else { return }
             hasUnsavedChanges = true
+            personalityWasEdited = true
+        }
+        .onChange(of: selectedEvasionStyle) {
+            guard officialCharacterID == nil else { return }
+            hasUnsavedChanges = true
+            evasionStyleWasEdited = true
         }
         .onDisappear {
             preview.stop()
@@ -110,6 +120,23 @@ struct VoiceSelectionView: View {
                 }
 
             Text("会話と外部エージェントへの指示に使われます。パスワードや秘密情報は入れないでください。")
+                .font(.caption2)
+                .foregroundStyle(palette.secondaryText.opacity(0.82))
+
+            HStack {
+                Label("場所を譲るとき", systemImage: "arrow.up.left.and.arrow.down.right")
+                    .font(.callout.weight(.semibold))
+                Spacer()
+                Picker("Evasion style", selection: $selectedEvasionStyle) {
+                    ForEach(EvasionStyle.allCases) { style in
+                        Text(style.label).tag(style)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 150)
+            }
+
+            Text("保存時に性格から候補を一度だけ提案します。ここで選んだ値は常に優先されます。")
                 .font(.caption2)
                 .foregroundStyle(palette.secondaryText.opacity(0.82))
         }
@@ -350,6 +377,26 @@ struct VoiceSelectionView: View {
         )
         if officialCharacterID == nil {
             PetPersonalityStore.customPersonality = customPersonality
+            if evasionStyleWasEdited {
+                PetEvasionStyleStore.saveUserSelection(selectedEvasionStyle)
+            } else {
+                PetEvasionStyleStore.importedStyle = selectedEvasionStyle
+            }
+            try? PetCharacterStore.updateImportedEvasionStyle(selectedEvasionStyle)
+
+            if personalityWasEdited,
+               !evasionStyleWasEdited,
+               !PetEvasionStyleStore.hasUserOverride {
+                let personality = customPersonality
+                Task { @MainActor in
+                    let suggestedStyle = await PetEvasionStyleClassifier.suggestedStyle(for: personality)
+                    guard PetEvasionStyleStore.saveSuggestionIfAllowed(suggestedStyle) else { return }
+                    try? PetCharacterStore.updateImportedEvasionStyle(suggestedStyle)
+                    if refreshPetOnApply {
+                        PomegranatePetController.shared.showPet()
+                    }
+                }
+            }
         }
         hasUnsavedChanges = false
         if refreshPetOnApply {

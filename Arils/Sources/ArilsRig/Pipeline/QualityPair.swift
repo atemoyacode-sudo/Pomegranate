@@ -275,7 +275,13 @@ struct QualityPairInspector {
             }
         }
         let normalizedHistogram = histogramWeight > 0 ? histogram.map { $0 / histogramWeight } : histogram
-        let headWidthRatio = layout.map { Float($0.headRect.width / CGFloat(max(1, bitmap.width))) } ?? 0
+        // FaceLayout is expressed in original-image pixels, while `bitmap` is
+        // the downscaled analysis copy. Mixing those units made large source
+        // images appear to have impossibly wide heads and distorted pair
+        // confidence when front/side resolutions differed.
+        let headWidthRatio = layout.map {
+            Float($0.headRect.width / CGFloat(max(1, input.context.originalImage.width)))
+        } ?? 0
         return Metrics(
             faceConfidence: layout?.confidence ?? 0,
             headWidthRatio: headWidthRatio,

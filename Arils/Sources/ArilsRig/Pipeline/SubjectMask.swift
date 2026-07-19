@@ -1,6 +1,7 @@
 import CoreGraphics
 import CoreVideo
 import Foundation
+import simd
 import Vision
 
 /// Everything the analysis stages share: the original image, an analysis-sized
@@ -117,6 +118,112 @@ public struct VisionSubjectMaskProvider: SubjectMaskProviding {
             }
         }
         return plane
+    }
+}
+
+/// Separates a character from a mostly uniform opaque background by flooding
+/// background-colored pixels inward from the image border. Unlike a simple
+/// per-pixel color key, the flood fill preserves dark details enclosed by the
+/// character silhouette (eyes, clothes, shadows) as foreground.
+///
+/// This is intentionally a fallback after Vision segmentation. It targets the
+/// common illustration/export shape of an opaque PNG or JPEG with a flat
+/// studio-color background; varied photographic backgrounds are rejected.
+/// Note: an arbiter that computed both this and the Vision mask and picked by
+/// coverage was tried and reverted — a flood that leaks through
+/// background-colored hair can lose as little area as Vision's rounded blob,
+/// so coverage cannot tell the two failure modes apart. See
+/// `Arils/ROADMAP_POSE.md` (マスク品質) for the criteria a future retry needs.
+public struct BorderBackgroundSubjectMaskProvider: SubjectMaskProviding {
+    public let isAuthoritativeAlpha = false
+
+    public init() {}
+
+    public func mask(for context: AnalysisContext) async -> FloatPlane? {
+        let bitmap = context.analysis
+        guard bitmap.width >= 8, bitmap.height >= 8 else { return nil }
+
+        var borderColors: [SIMD3<Float>] = []
+        borderColors.reserveCapacity((bitmap.width + bitmap.height) * 2)
+
+        func straightColor(x: Int, y: Int) -> SIMD3<Float>? {
+            let pixel = bitmap.rgba(x: x, y: y)
+            guard pixel.w > 0.98 else { return nil }
+            return SIMD3(pixel.x, pixel.y, pixel.z) / pixel.w
+        }
+
+        for x in 0..<bitmap.width {
+            if let color = straightColor(x: x, y: 0) { borderColors.append(color) }
+            if let color = straightColor(x: x, y: bitmap.height - 1) { borderColors.append(color) }
+        }
+        if bitmap.height > 2 {
+            for y in 1..<(bitmap.height - 1) {
+                if let color = straightColor(x: 0, y: y) { borderColors.append(color) }
+                if let color = straightColor(x: bitmap.width - 1, y: y) { borderColors.append(color) }
+            }
+        }
+        guard borderColors.count >= 16 else { return nil }
+
+        let mean = borderColors.reduce(SIMD3<Float>.zero, +) / Float(borderColors.count)
+        let variance = borderColors.reduce(Float.zero) { partial, color in
+            let delta = color - mean
+            return partial + simd_dot(delta, delta)
+        } / Float(borderColors.count)
+        let deviation = sqrt(max(0, variance))
+
+        // A highly varied border is not a flat-background illustration. Let
+        // the pipeline report that it cannot isolate the subject instead of
+        // manufacturing a full-frame silhouette.
+        guard deviation <= 0.10 else { return nil }
+        let threshold = min(0.18, max(0.055, 0.055 + deviation * 2.5))
+
+        var isBackground = [Bool](repeating: false, count: bitmap.width * bitmap.height)
+        var queue: [Int] = []
+        queue.reserveCapacity(bitmap.width * bitmap.height / 2)
+
+        func isBackgroundColor(x: Int, y: Int) -> Bool {
+            guard let color = straightColor(x: x, y: y) else { return false }
+            return simd_distance(color, mean) <= threshold
+        }
+
+        func enqueue(_ x: Int, _ y: Int) {
+            guard x >= 0, x < bitmap.width, y >= 0, y < bitmap.height else { return }
+            let index = y * bitmap.width + x
+            guard !isBackground[index], isBackgroundColor(x: x, y: y) else { return }
+            isBackground[index] = true
+            queue.append(index)
+        }
+
+        for x in 0..<bitmap.width {
+            enqueue(x, 0)
+            enqueue(x, bitmap.height - 1)
+        }
+        for y in 0..<bitmap.height {
+            enqueue(0, y)
+            enqueue(bitmap.width - 1, y)
+        }
+
+        var cursor = 0
+        while cursor < queue.count {
+            let index = queue[cursor]
+            cursor += 1
+            let x = index % bitmap.width
+            let y = index / bitmap.width
+            enqueue(x - 1, y)
+            enqueue(x + 1, y)
+            enqueue(x, y - 1)
+            enqueue(x, y + 1)
+        }
+
+        var result = FloatPlane(width: bitmap.width, height: bitmap.height)
+        var foregroundCount = 0
+        for index in result.values.indices where !isBackground[index] {
+            result.values[index] = 1
+            foregroundCount += 1
+        }
+        let coverage = Float(foregroundCount) / Float(max(1, result.values.count))
+        guard coverage >= 0.02, coverage <= 0.90 else { return nil }
+        return result
     }
 }
 

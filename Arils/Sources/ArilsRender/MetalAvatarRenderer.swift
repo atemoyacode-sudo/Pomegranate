@@ -228,11 +228,22 @@ public final class MetalAvatarRenderer: AvatarRendering {
         }
         let cameraDistance = imageSize.y * 6.35 // approximately a 9-degree vertical FOV
         let depthRange = max(imageSize.x, imageSize.y) * 4
+        // Draw-order bias in depth units. Its job is to let the intended
+        // layer order (body < head < mouth < eyes) win wherever two parts
+        // sample nearly the same surface. The body's coarse grid and the
+        // head's finer grid interpolate the shared depth map differently by
+        // up to a few dozen pixels near the neck, so a per-step bias worth
+        // ~3% of the image (0.008 * depthRange) absorbs that mismatch —
+        // without it the head's feathered chin edge loses the depth test
+        // against the body's collar fill and vanishes into a dark seam line.
+        // Occlusion *within* a part (nose vs cheek during a turn) uses one
+        // shared bias and is unaffected.
+        let drawOrderBiasStep: Float = 0.008
         func draw(_ part: PartResources, pipeline: MTLRenderPipelineState, depth: MTLDepthStencilState) {
             var uniforms = Uniforms(
                 scale: ndcScale, offset: ndcOffset, opacity: part.opacity,
                 cameraDistance: cameraDistance, depthRange: depthRange,
-                zBias: Float(parts.firstIndex { $0.partID == part.partID } ?? 0) * 0.000_01
+                zBias: Float(parts.firstIndex { $0.partID == part.partID } ?? 0) * drawOrderBiasStep
             )
             encoder.setRenderPipelineState(pipeline)
             encoder.setDepthStencilState(depth)

@@ -1,4 +1,5 @@
 import AppKit
+import Arils
 import CoreGraphics
 import Foundation
 import NaturalLanguage
@@ -7,6 +8,279 @@ import Testing
 
 @MainActor
 struct pomegranateTests {
+
+    // MARK: - LaMa underpaint beta
+
+    @Test func laMaUnderpaintDefaultsOffAndRejectsRemoteEndpoints() {
+        #expect(!LaMaInpaintingSettingsStore.defaultEnabled)
+        #expect(LaMaInpaintingClient.isAllowedEndpoint(
+            URL(string: "http://127.0.0.1:8123/v1/inpaint")!
+        ))
+        #expect(LaMaInpaintingClient.isAllowedEndpoint(
+            URL(string: "http://localhost:8123/v1/inpaint")!
+        ))
+        #expect(!LaMaInpaintingClient.isAllowedEndpoint(
+            URL(string: "https://127.0.0.1:8123/v1/inpaint")!
+        ))
+        #expect(!LaMaInpaintingClient.isAllowedEndpoint(
+            URL(string: "http://example.com/v1/inpaint")!
+        ))
+        #expect(
+            LaMaInpaintingError.server(status: 503, message: "warming up").localizedDescription
+                == "LaMa server error 503: warming up"
+        )
+    }
+
+    @Test func laMaUnavailableGuidanceIncludesTheRealErrorAndSetupCommands() {
+        #expect(
+            LaMaInpaintingSetupGuidance.unavailableStatus(
+                errorDescription: "Could not connect to the server."
+            ) == "Unavailable: Could not connect to the server."
+        )
+        #expect(
+            LaMaInpaintingSetupGuidance.bootstrapCommand
+                == "scripts/bootstrap-lama-inpainting.sh"
+        )
+        #expect(
+            LaMaInpaintingSetupGuidance.startCommand
+                == "scripts/start-lama-inpainting.sh"
+        )
+    }
+
+    @Test func laMaClientSendsPNGInputsAndAcceptsSameSizePNGOutput() async throws {
+        let endpoint = URL(string: "http://127.0.0.1:18124/v1/inpaint")!
+        let source = try Self.makeTinyCGImage(red: 0.8, green: 0.1, blue: 0.2)
+        let output = try Self.makeTinyCGImage(red: 0.1, green: 0.8, blue: 0.2)
+        let outputPNG = try #require(
+            NSBitmapImageRep(cgImage: output).representation(using: .png, properties: [:])
+        )
+        LaMaClientURLProtocol.reset(responseData: outputPNG)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [LaMaClientURLProtocol.self]
+        let client = LaMaInpaintingClient(
+            endpoint: endpoint,
+            session: URLSession(configuration: configuration)
+        )
+
+        let result = try await client.inpaint(
+            OcclusionInpaintingRequest(sourceImage: source, maskImage: source)
+        )
+        #expect(result.width == source.width)
+        #expect(result.height == source.height)
+        #expect(client.report == LaMaInpaintingReport(attempts: 1, successes: 1, failures: 0))
+
+        let request = try #require(LaMaClientURLProtocol.recordedRequest())
+        let body = try Self.jsonBody(from: request)
+        #expect((body["image"] as? String)?.isEmpty == false)
+        #expect((body["mask"] as? String)?.isEmpty == false)
+    }
+
+    private static func makeTinyCGImage(red: CGFloat, green: CGFloat, blue: CGFloat) throws -> CGImage {
+        let context = try #require(CGContext(
+            data: nil,
+            width: 2,
+            height: 2,
+            bitsPerComponent: 8,
+            bytesPerRow: 8,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        context.setFillColor(red: red, green: green, blue: blue, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: 2, height: 2))
+        return try #require(context.makeImage())
+    }
+
+    // MARK: - Pet evasion
+
+    @Test func petEvasionObstructionUsesAreaRatioOrCenterCoverage() {
+        let pet = CGRect(x: 100, y: 100, width: 100, height: 100)
+
+        #expect(PetEvasionGeometry.isObstructed(
+            petFrame: pet,
+            by: CGRect(x: 100, y: 100, width: 25, height: 100)
+        ))
+        #expect(PetEvasionGeometry.isObstructed(
+            petFrame: pet,
+            by: CGRect(x: 149, y: 149, width: 2, height: 2)
+        ))
+        #expect(!PetEvasionGeometry.isObstructed(
+            petFrame: pet,
+            by: CGRect(x: 100, y: 100, width: 10, height: 10)
+        ))
+    }
+
+    @Test func petEvasionChoosesNearestUnoccupiedFrame() throws {
+        let pet = CGRect(x: 740, y: 20, width: 240, height: 300)
+        let screen = CGRect(x: 0, y: 0, width: 1000, height: 800)
+        let blockingWindow = CGRect(x: 500, y: 0, width: 500, height: 800)
+
+        let destination = try #require(PetEvasionGeometry.nearestAvailableFrame(
+            for: pet,
+            in: screen,
+            avoiding: [blockingWindow]
+        ))
+
+        #expect(destination.maxX < blockingWindow.minX)
+        #expect(screen.insetBy(dx: 12, dy: 12).contains(destination))
+    }
+
+    @Test func petEvasionFallsBackWhenNoFreeRectangleExists() {
+        let screen = CGRect(x: 0, y: 0, width: 800, height: 600)
+        let destination = PetEvasionGeometry.nearestAvailableFrame(
+            for: CGRect(x: 500, y: 20, width: 260, height: 340),
+            in: screen,
+            avoiding: [screen]
+        )
+        #expect(destination == nil)
+        #expect(PetEvasionGeometry.isFullscreen(screen, on: screen))
+    }
+
+    @Test func petEvasionRequiresPointerPressureInsteadOfWindowOverlapAlone() {
+        let pet = CGRect(x: 700, y: 20, width: 260, height: 340)
+
+        #expect(PetEvasionGeometry.isPointerRequestingSpace(
+            around: pet,
+            pointer: CGPoint(x: pet.minX - 24, y: pet.midY)
+        ))
+        #expect(!PetEvasionGeometry.isPointerRequestingSpace(
+            around: pet,
+            pointer: CGPoint(x: pet.midX, y: pet.midY)
+        ))
+        #expect(!PetEvasionGeometry.isPointerRequestingSpace(
+            around: pet,
+            pointer: CGPoint(x: 100, y: 100)
+        ))
+    }
+
+    @Test func petEvasionDestinationKeepsClearOfTheUsersPointer() throws {
+        let pet = CGRect(x: 700, y: 20, width: 260, height: 340)
+        let pointer = CGPoint(x: 680, y: pet.midY)
+        let destination = try #require(PetEvasionGeometry.nearestAvailableFrame(
+            for: pet,
+            in: CGRect(x: 0, y: 0, width: 1200, height: 800),
+            avoiding: [],
+            avoidingPoint: pointer
+        ))
+
+        #expect(!destination.contains(pointer))
+        #expect(destination.origin != pet.origin)
+    }
+
+    @Test func petEvasionBetaDefaultsOff() {
+        #expect(PetEvasionSettingsStore.defaultEnabled == false)
+    }
+
+    @Test func petEvasionStateMachineWaitsThenMovesAndReturnsAfterHysteresis() {
+        let start = Date(timeIntervalSince1970: 1_000)
+        let destination = CGRect(x: 20, y: 20, width: 260, height: 340)
+        let profile = EvasionProfiles.profile(for: .calm)
+        let policy = PetEvasionPolicy(returnDelay: 8, cooldown: 15)
+        var machine = PetEvasionStateMachine()
+
+        let anticipating = machine.update(
+            obstructed: true,
+            destination: destination,
+            focusedWindowIsFullscreen: false,
+            manualPlacementProtected: false,
+            profile: profile,
+            policy: policy,
+            now: start
+        )
+        #expect(anticipating == .none)
+        #expect(machine.phase == .anticipating)
+
+        let moving = machine.update(
+            obstructed: true,
+            destination: destination,
+            focusedWindowIsFullscreen: false,
+            manualPlacementProtected: false,
+            profile: profile,
+            policy: policy,
+            now: start.addingTimeInterval(0.21)
+        )
+        #expect(moving == .move(to: destination))
+        machine.movementCompleted(at: start.addingTimeInterval(0.75))
+        #expect(machine.phase == .displaced)
+
+        #expect(machine.update(
+            obstructed: false,
+            homeObstructed: true,
+            destination: nil,
+            focusedWindowIsFullscreen: false,
+            manualPlacementProtected: false,
+            profile: profile,
+            policy: policy,
+            now: start.addingTimeInterval(1)
+        ) == .none)
+        #expect(machine.phase == .displaced)
+
+        #expect(machine.update(
+            obstructed: false,
+            destination: nil,
+            focusedWindowIsFullscreen: false,
+            manualPlacementProtected: false,
+            profile: profile,
+            policy: policy,
+            now: start.addingTimeInterval(16)
+        ) == .none)
+        #expect(machine.update(
+            obstructed: false,
+            destination: nil,
+            focusedWindowIsFullscreen: false,
+            manualPlacementProtected: false,
+            profile: profile,
+            policy: policy,
+            now: start.addingTimeInterval(23.9)
+        ) == .none)
+        #expect(machine.update(
+            obstructed: false,
+            destination: nil,
+            focusedWindowIsFullscreen: false,
+            manualPlacementProtected: false,
+            profile: profile,
+            policy: policy,
+            now: start.addingTimeInterval(24)
+        ) == .returnHome)
+    }
+
+    @Test func petEvasionManualPlacementAndFullscreenUseSafeFallbacks() {
+        let now = Date(timeIntervalSince1970: 2_000)
+        let destination = CGRect(x: 10, y: 10, width: 100, height: 100)
+        let profile = EvasionProfiles.profile(for: .cute)
+        let policy = PetEvasionPolicy()
+        var machine = PetEvasionStateMachine()
+
+        #expect(machine.update(
+            obstructed: true,
+            destination: destination,
+            focusedWindowIsFullscreen: false,
+            manualPlacementProtected: true,
+            profile: profile,
+            policy: policy,
+            now: now
+        ) == .ghost)
+        #expect(machine.phase == .settled)
+
+        #expect(machine.update(
+            obstructed: true,
+            destination: nil,
+            focusedWindowIsFullscreen: true,
+            manualPlacementProtected: false,
+            profile: profile,
+            policy: policy,
+            now: now
+        ) == .hide)
+    }
+
+    @Test func petEvasionProfilesAndOfficialMappingsAreDataDriven() {
+        let profiles = EvasionStyle.allCases.map(EvasionProfiles.profile(for:))
+        #expect(profiles.count == 5)
+        #expect(EvasionProfiles.profile(for: .cute).bodyCue == .startledHop)
+        #expect(EvasionProfiles.profile(for: .robot).soundEffect == .systemBeep)
+        #expect(PetEvasionStyleResolver.style(officialCharacterID: "pome-default", importedStyle: .robot) == .cute)
+        #expect(PetEvasionStyleResolver.style(officialCharacterID: nil, importedStyle: .robot) == .robot)
+        #expect(PetEvasionStyleResolver.style(officialCharacterID: nil, importedStyle: nil) == .calm)
+    }
 
     @Test func cherryConnectionDelaysMotionAfterStateChange() async throws {
         let core = HesitateCore()
@@ -2379,6 +2653,51 @@ private final class OllamaClientURLProtocol: URLProtocol, @unchecked Sendable {
         let response = responses.removeFirst()
         stubResponsesByHost[host] = responses
         return response
+    }
+}
+
+private final class LaMaClientURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var requestValue: URLRequest?
+    nonisolated(unsafe) private static var responseData = Data()
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let data = Self.record(request)
+        let response = HTTPURLResponse(
+            url: request.url ?? URL(string: "http://127.0.0.1")!,
+            statusCode: 200,
+            httpVersion: nil,
+            headerFields: ["Content-Type": "image/png"]
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+
+    static func reset(responseData: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        requestValue = nil
+        self.responseData = responseData
+    }
+
+    static func recordedRequest() -> URLRequest? {
+        lock.lock()
+        defer { lock.unlock() }
+        return requestValue
+    }
+
+    private static func record(_ request: URLRequest) -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        requestValue = request
+        return responseData
     }
 }
 

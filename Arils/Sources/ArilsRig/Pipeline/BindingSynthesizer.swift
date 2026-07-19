@@ -38,6 +38,11 @@ public enum BindingSynthesizer {
                 // inherits the rise through the parent chain.
                 .scale(parameter: .breath, pivot: SIMD2(0.5, 1.0), gainX: 0.004, gainY: 0.011),
                 .rotate(parameter: .bodyAngleZ, pivot: SIMD2(0.5, 1.0), degreesPerUnit: 0.35),
+                // A head tilt is shared with the whole body. The head inherits
+                // this 22%, then adds the remaining 78% around the neck below;
+                // total visual tilt stays unchanged while the shoulder/neck
+                // seam no longer has to absorb the full relative rotation.
+                .rotate(parameter: .angleZ, pivot: SIMD2(0.5, 1.0), degreesPerUnit: 0.22),
                 .translate(parameter: .bodyAngleX, gainX: 0.004, gainY: 0),
                 // bodyY positive lifts; image y grows downward.
                 .translate(parameter: .bodyY, gainX: 0, gainY: -0.012),
@@ -80,7 +85,7 @@ public enum BindingSynthesizer {
             zOrder: 10,
             mesh: .grid(rect: plan.headRect, columns: 12, rows: 12),
             deformations: [
-                .rotate(parameter: .angleZ, pivot: SIMD2(0.5, 0.98), degreesPerUnit: 1.0),
+                .rotate(parameter: .angleZ, pivot: SIMD2(0.5, 0.98), degreesPerUnit: 0.78),
                 // Lateral/vertical shift accompanies the fake 3D turn so the
                 // whole head participates, not just the interior features.
                 .translate(parameter: .angleX, gainX: 0.0032, gainY: 0),
@@ -94,6 +99,35 @@ public enum BindingSynthesizer {
                     parameter: .hairFrontSway,
                     region: region(0.05, 0.02, 0.9, 0.55),
                     axis: .horizontal, profile: .bell, gain: 0.012
+                ),
+            ]
+        )
+
+        let neckSeamRect = plan.neckSeamRect
+        let seamHeight = Float(max(1, neckSeamRect.height))
+        let headHeight = Float(max(1, plan.headRect.height))
+        let seamNeckV = Interpolation.clamp(
+            Float((plan.neckY - neckSeamRect.minY) / max(1, neckSeamRect.height)),
+            0.1...0.9
+        )
+        let neckSeam = AvatarPart(
+            id: "neckSeam",
+            kind: .accessory,
+            parentID: "body",
+            rect: neckSeamRect,
+            pivot: SIMD2(0.5, seamNeckV),
+            zOrder: 9,
+            mesh: .grid(rect: neckSeamRect, columns: 16, rows: 8),
+            deformations: [
+                // Only the pixels above the true neck row follow pitch. The
+                // lower half remains identical to the fixed body, and the
+                // region op's horizontal fade keeps both side edges attached.
+                .regionSway(
+                    parameter: .angleY,
+                    region: region(0, 0, 1, seamNeckV),
+                    axis: .vertical,
+                    profile: .rampUp,
+                    gain: -0.0024 * headHeight / seamHeight
                 ),
             ]
         )
@@ -145,6 +179,7 @@ public enum BindingSynthesizer {
             imageHeight: plan.imageHeight,
             parts: [
                 body,
+                neckSeam,
                 head,
                 mouth,
                 eyePart(id: "eyeLeft", kind: .eyeLeft, rect: plan.eyeLeftRect, openParameter: .eyeLeftOpen, z: 30),
@@ -161,17 +196,31 @@ public enum BindingSynthesizer {
     public static func makeDepthRig(
         plan: PartPlan,
         depthMap: DepthMap,
-        depthScalePixels: Float? = nil
+        depthScalePixels: Float? = nil,
+        maximumHeadDepthPixels: Float? = nil
     ) -> AvatarRig {
         var rig = makeRig(plan: plan)
         rig.formatVersion = AvatarRig.currentFormatVersion
         let depthScalePixels = depthScalePixels ?? Float(plan.imageWidth)
+        let headDepthCap = maximumHeadDepthPixels.flatMap { value in
+            value.isFinite && value > 0 ? value : nil
+        }
         for index in rig.parts.indices {
             var part = rig.parts[index]
+            let capsHeadSurface = switch part.kind {
+            case .head, .eyeLeft, .eyeRight, .mouth:
+                true
+            case .body, .hairBack, .hairFront, .accessory:
+                false
+            }
             part.mesh.depths = part.mesh.vertices.map { vertex in
                 let u = vertex.x / Float(max(1, plan.imageWidth))
                 let v = vertex.y / Float(max(1, plan.imageHeight))
-                return depthMap.sample(u: u, v: v) * depthScalePixels
+                let sampled = depthMap.sample(u: u, v: v) * depthScalePixels
+                if capsHeadSurface, let headDepthCap {
+                    return min(sampled, headDepthCap)
+                }
+                return sampled
             }
             if part.kind == .head {
                 part.deformations.removeAll { operation in
@@ -189,12 +238,31 @@ public enum BindingSynthesizer {
                     at: 1
                 )
                 part.deformations.insert(
-                    .rotate3D(parameter: .angleY, axis: .x, pivot: SIMD3(0.5, 0.98, 0), degreesPerUnit: -1),
+                    .rotate3D(parameter: .angleY, axis: .x, pivot: SIMD3(0.5, 0.98, 0), degreesPerUnit: 1),
                     at: 2
                 )
             }
             rig.parts[index] = part
         }
         return rig
+    }
+
+    /// A face-scale upper bound for depth reconstructed from the side image.
+    ///
+    /// `ThicknessProfile` sees the complete subject silhouette. With long
+    /// twin-tails or a wide veil, using that width directly makes the face as
+    /// deep as the hair is wide. Eye spacing and the front head cut are much
+    /// better skull-size signals, so keep facial layers within this bound.
+    /// The body depth remains uncapped because broad clothing is real body
+    /// geometry and does not participate in the head pitch operation.
+    static func recommendedHeadDepthCap(plan: PartPlan) -> Float {
+        let headWidth = Float(plan.headRect.width)
+        guard headWidth.isFinite, headWidth > 0 else { return 0 }
+
+        let eyeSpan = abs(Float(plan.eyeRightRect.midX - plan.eyeLeftRect.midX))
+        let faceScale = eyeSpan.isFinite && eyeSpan > headWidth * 0.15
+            ? eyeSpan
+            : headWidth * 0.34
+        return min(headWidth * 0.40, max(headWidth * 0.22, faceScale))
     }
 }

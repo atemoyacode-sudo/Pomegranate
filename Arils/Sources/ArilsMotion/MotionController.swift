@@ -80,6 +80,9 @@ public final class MotionController {
         for layer in layers {
             layer.update(context: context, values: &values)
         }
+        if let headPitch = context.inputs.headPitch, headPitch.isFinite {
+            values.add(.angleY, headPitch)
+        }
 
         // Hair physics is driven by how fast the head is actually moving
         // (post-blend), differentiated across frames.

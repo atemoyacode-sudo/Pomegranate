@@ -105,7 +105,12 @@ public final class GazeLayer: MotionLayer {
         values.override(.eyeBallX, eyes.x)
         values.override(.eyeBallY, eyes.y)
         values.add(.angleX, head.x * 14)
-        values.add(.angleY, head.y * 9)
+        // A host-driven Quality pitch replaces this one gaze contribution,
+        // not the complete angleY channel: idle drift and sneeze motion are
+        // composed later by MotionController and must remain visible.
+        if context.inputs.headPitch == nil {
+            values.add(.angleY, head.y * 9)
+        }
         // A touch of roll makes horizontal head turns look curious, not robotic.
         values.add(.angleZ, head.x * 2.2)
     }

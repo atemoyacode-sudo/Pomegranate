@@ -55,6 +55,10 @@ public final class CharacterEngine {
     /// make manual and automatic hybrid turns drive the v2 depth rig exactly;
     /// Standard engines leave it nil and retain motion-generated yaw.
     public var viewAngleXOverride: Float?
+    /// Optional host-driven pitch in degrees (positive = up). It replaces the
+    /// gaze layer's head-pitch contribution while preserving idle drift and
+    /// transient motion such as sneezes.
+    public var viewAngleYOverride: Float?
     /// Called when the user clicks the character without dragging. The engine
     /// view consumes mouse events, so hosts hook tap-to-interact here.
     public var onTap: (() -> Void)?
@@ -155,7 +159,7 @@ public final class CharacterEngine {
     /// call it directly when driving a custom renderer.
     public func parameters(at time: Double) -> [ParameterID: Float] {
         var values = controller.update(at: time, inputs: currentInputs(at: time))
-        if let viewAngleXOverride {
+        if let viewAngleXOverride, viewAngleXOverride.isFinite {
             values[.angleX] = min(max(viewAngleXOverride, -20), 20)
         }
         return values
@@ -173,7 +177,7 @@ public final class CharacterEngine {
     /// wrappers (the Quality two-view engine) can derive behavior — like
     /// turning toward whatever the character is looking at.
     public var currentGazeTarget: SIMD2<Float>? {
-        externalGazeTarget ?? hoverImagePoint.map(gazeTarget(fromImagePoint:))
+        sanitizedExternalGazeTarget ?? hoverImagePoint.map(gazeTarget(fromImagePoint:))
     }
 
     // MARK: - Audio
@@ -202,27 +206,53 @@ public final class CharacterEngine {
 
     private func currentInputs(at time: Double) -> MotionInputs {
         MotionInputs(
-            pointer: externalGazeTarget ?? hoverImagePoint.map(gazeTarget(fromImagePoint:)),
+            pointer: sanitizedExternalGazeTarget ?? hoverImagePoint.map(gazeTarget(fromImagePoint:)),
             isSpeaking: isSpeaking,
             lipSync: isSpeaking ? lipSyncAnalyzer.currentFrame() : nil,
             petting: currentPetting(at: time),
-            energy: energy
+            energy: energy,
+            headPitch: viewAngleYOverride.flatMap { value in
+                value.isFinite ? min(max(value, -20), 20) : nil
+            }
         )
     }
 
     /// Image pixels → gaze target normalized around the head center.
     private func gazeTarget(fromImagePoint point: SIMD2<Float>) -> SIMD2<Float> {
-        let center = SIMD2(Float(headRect.midX), Float(headRect.midY))
-        let halfSpan = max(imageSize.x, imageSize.y) * 0.5
-        guard halfSpan > 0 else { return .zero }
+        Self.normalizedGazeTarget(
+            imagePoint: point,
+            headCenter: SIMD2(Float(headRect.midX), Float(headRect.midY)),
+            imageSize: imageSize
+        )
+    }
+
+    /// Pure mapping used by the view and regression tests. Each direction is
+    /// normalized by its own distance from the head center to the image edge,
+    /// so a head near the top of a full-body image can still look fully up.
+    nonisolated static func normalizedGazeTarget(
+        imagePoint point: SIMD2<Float>,
+        headCenter center: SIMD2<Float>,
+        imageSize: SIMD2<Float>
+    ) -> SIMD2<Float> {
+        guard point.x.isFinite, point.y.isFinite,
+              center.x.isFinite, center.y.isFinite,
+              imageSize.x > 0, imageSize.y > 0 else { return .zero }
+        let xSpan = point.x < center.x ? center.x : imageSize.x - center.x
+        let ySpan = point.y < center.y ? center.y : imageSize.y - center.y
         return simd_clamp(
             SIMD2(
-                (point.x - center.x) / halfSpan,
-                (center.y - point.y) / halfSpan // image y down → gaze y up
+                (point.x - center.x) / max(1, xSpan),
+                (center.y - point.y) / max(1, ySpan) // image y down → gaze y up
             ),
             SIMD2(-1, -1),
             SIMD2(1, 1)
         )
+    }
+
+    private var sanitizedExternalGazeTarget: SIMD2<Float>? {
+        guard let target = externalGazeTarget,
+              target.x.isFinite, target.y.isFinite else { return nil }
+        return simd_clamp(target, SIMD2(-1, -1), SIMD2(1, 1))
     }
 
     private func handleDrag(_ event: AvatarDragEvent) {

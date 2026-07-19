@@ -45,18 +45,24 @@ public struct MotionInputs: Sendable, Equatable {
     public var petting: PettingInput?
     /// Arousal 0...1; scales idle-motion amplitude and breathing rate.
     public var energy: Float
+    /// Optional host-driven head pitch in degrees. When present, it replaces
+    /// only the gaze layer's head-pitch contribution; idle drift and transient
+    /// motions such as a sneeze remain additive.
+    public var headPitch: Float?
 
     public init(
         pointer: SIMD2<Float>? = nil,
         isSpeaking: Bool = false,
         lipSync: LipSyncFrame? = nil,
         petting: PettingInput? = nil,
-        energy: Float = 0.5
+        energy: Float = 0.5,
+        headPitch: Float? = nil
     ) {
         self.pointer = pointer
         self.isSpeaking = isSpeaking
         self.lipSync = lipSync
         self.petting = petting
         self.energy = energy
+        self.headPitch = headPitch
     }
 }

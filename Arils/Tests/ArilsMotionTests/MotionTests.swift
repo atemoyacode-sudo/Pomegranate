@@ -268,6 +268,22 @@ private func run(
     #expect((frames.last![.mouthOpen] ?? 1) < 0.15)
 }
 
+@Test func hostDrivenPitchPreservesTheSneezeProfile() {
+    let controller = MotionController(
+        descriptors: StandardParameters.all,
+        configuration: MotionController.Configuration(seed: 7, sneezeInterval: .infinity)
+    )
+    let inputs: (Double) -> MotionInputs = { _ in MotionInputs(headPitch: 8) }
+    _ = run(controller, seconds: 1, inputs: inputs)
+    controller.requestSneeze()
+    let frames = run(controller, seconds: 2.6, from: 1, inputs: inputs)
+
+    #expect(frames.contains { ($0[.angleY] ?? 0) > 10 })
+    #expect(frames.contains {
+        ($0[.angleY] ?? 0) < 1 && ($0[.mouthOpen] ?? 0) > 0.5 && ($0[.eyeLeftOpen] ?? 1) < 0.15
+    })
+}
+
 @Test func spontaneousSneezesFollowTheConfiguredInterval() {
     let controller = MotionController(
         descriptors: StandardParameters.all,

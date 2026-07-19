@@ -47,14 +47,22 @@ public enum Rotation3DAxis: String, Codable, Sendable {
 /// Live2D-grade deformation) only requires teaching `DeformationEvaluator`
 /// about it; documents that don't use the new case remain readable by old code.
 public enum DeformationOp: Codable, Equatable, Sendable {
-    /// Rigid translation. Inherited by child parts.
+    /// Rigid translation. Inherited by child parts. The automatic head
+    /// `.angleY` binding is evaluated as a boundary-bounded warp for legacy
+    /// Standard/2D rigs so their rectangular crop remains attached to the body.
     case translate(parameter: ParameterID, gainX: Float, gainY: Float)
 
     /// Rigid rotation around `pivot`. Inherited by child parts.
     case rotate(parameter: ParameterID, pivot: SIMD2<Float>, degreesPerUnit: Float)
 
-    /// Rigid 3D rotation around a part-local pivot. Only v2 depth rigs emit
-    /// this operation; legacy documents retain `perspectiveShift`.
+    /// 3D rotation around a part-local pivot. Only v2 depth rigs emit
+    /// this operation; legacy documents retain `perspectiveShift`. Pivot X/Y
+    /// are normalized within the part rect. Pivot Z is an image-space depth
+    /// offset from the character's central Z=0 plane (the mesh stores its
+    /// visible front surface at positive Z). The evaluator fades the angle to
+    /// zero toward the pivot row so the seam against non-rotating parts stays
+    /// closed. Yaw and pitch use different taper bands because pitch must keep
+    /// facial landmarks moving together (see `DeformationEvaluator3D`).
     case rotate3D(
         parameter: ParameterID,
         axis: Rotation3DAxis,

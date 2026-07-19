@@ -5,6 +5,7 @@ struct PetFloatingView: View {
     let asset: SavedPetCharacter
     let onClose: () -> Void
     let onReaderModeChange: (Bool) -> Void
+    let evasionPresentation: PetEvasionPresentation
     private let cachedImage: NSImage?
     private let connection = CherryConnection()
     @State private var voice: PetVoiceConversation
@@ -18,11 +19,13 @@ struct PetFloatingView: View {
     init(
         asset: SavedPetCharacter,
         onClose: @escaping () -> Void,
-        onReaderModeChange: @escaping (Bool) -> Void
+        onReaderModeChange: @escaping (Bool) -> Void,
+        evasionPresentation: PetEvasionPresentation
     ) {
         self.asset = asset
         self.onClose = onClose
         self.onReaderModeChange = onReaderModeChange
+        self.evasionPresentation = evasionPresentation
         self.cachedImage = asset.image
         self._voice = State(
             initialValue: PetVoiceConversation(
@@ -54,6 +57,14 @@ struct PetFloatingView: View {
         }
         .onChange(of: agentPreferences) {
             PomeAgentPreferenceStore.current = agentPreferences
+        }
+        .onChange(of: evasionPresentation.cueSequence) {
+            if evasionPresentation.cueSoundEffect == .systemBeep {
+                NSSound.beep()
+            }
+            if let line = evasionPresentation.cueVoiceLine {
+                voice.speakEvasionCue(line)
+            }
         }
     }
 
@@ -468,16 +479,23 @@ struct PetFloatingView: View {
             touched: touched,
             isSpeaking: voice.isSpeaking,
             isListening: voice.isListening,
-            speechEnergy: voice.isSpeaking ? voice.speechPlaybackEnergy : nil
+            speechEnergy: voice.isSpeaking ? voice.speechPlaybackEnergy : nil,
+            evasionCue: evasionPresentation.motionCue(at: date)
         )
         return connection.parameters(from: voice.core.snapshot, trilobite: .inactive, context: context, at: date)
     }
 
     private var characterScale: CGFloat {
-        if voice.isListening {
-            return 1.02 + CGFloat(voice.listeningLevel) * 0.06
+        let evasionScale: CGFloat = switch (evasionPresentation.style, evasionPresentation.phase) {
+        case (.cute, .anticipating), (.cute, .evading): 1.045
+        case (.calm, .anticipating): 0.985
+        case (.robot, .anticipating), (.robot, .evading): 0.995
+        default: 1.0
         }
-        return isPetTouched ? 1.045 : 1.0
+        if voice.isListening {
+            return (1.02 + CGFloat(voice.listeningLevel) * 0.06) * evasionScale
+        }
+        return (isPetTouched ? 1.045 : 1.0) * evasionScale
     }
 
     private var voiceIndicatorSymbol: String {

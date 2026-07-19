@@ -171,6 +171,22 @@ final class PetVoiceConversation {
         }
     }
 
+    /// Plays the rate-limited evasion line only while otherwise idle. In-progress listening,
+    /// generation, approvals, and spoken replies always win and are never interrupted by moving.
+    func speakEvasionCue(_ text: String) {
+        let line = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard phase == .idle, !line.isEmpty else { return }
+        responseText = line
+        responseSpeech = .fallback
+        phase = .speaking
+        core.request(.surprised)
+        speechOutput.speak(line, speech: .fallback) { [weak self] in
+            guard let self else { return }
+            self.phase = .idle
+            self.core.request(.idle)
+        }
+    }
+
     func stopResponseGeneration() {
         interactionTask?.cancel()
         interactionTask = nil

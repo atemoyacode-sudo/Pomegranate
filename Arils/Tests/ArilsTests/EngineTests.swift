@@ -102,6 +102,16 @@ private func settle(_ model: inout QualityTurnModel, gazeX: Float?, direction: Q
     return result
 }
 
+private func settlePitch(_ model: inout QualityTurnModel, gazeY: Float?, seconds: Float = 4) -> Float {
+    var result: Float = 0
+    var elapsed: Float = 0
+    while elapsed < seconds {
+        result = model.stepPitch(gazeY: gazeY, deltaTime: 1.0 / 30.0)
+        elapsed += 1.0 / 30.0
+    }
+    return result
+}
+
 @Test func turnModelTurnsTowardTheSupportedSide() {
     var model = QualityTurnModel()
     let turn = settle(&model, gazeX: 0.9, direction: .right)
@@ -133,11 +143,60 @@ private func settle(_ model: inout QualityTurnModel, gazeX: Float?, direction: Q
     #expect(turn < -0.9)
 }
 
+@Test func turnModelTracksVerticalGazeInBothDirections() {
+    var upModel = QualityTurnModel()
+    var downModel = QualityTurnModel()
+    #expect(settlePitch(&upModel, gazeY: 0.9) > 0.9)
+    #expect(settlePitch(&downModel, gazeY: -0.9) < -0.9)
+}
+
+@Test func turnModelPitchHasADeadZoneAndReturnsToCenter() {
+    var model = QualityTurnModel()
+    #expect(abs(settlePitch(&model, gazeY: 0.1)) < 0.02)
+    _ = settlePitch(&model, gazeY: 0.9)
+    #expect(abs(settlePitch(&model, gazeY: nil)) < 0.02)
+}
+
+@Test func turnModelManualPoseCanSeedAutomaticResumeWithoutSnappingBack() {
+    var model = QualityTurnModel()
+    _ = settlePitch(&model, gazeY: 0.9)
+    model.snap(turn: 0, pitch: -1)
+    let firstAutomaticFrame = model.stepPitch(gazeY: nil, deltaTime: 1.0 / 30.0)
+    #expect(firstAutomaticFrame < -0.9)
+}
+
+@Test func turnModelRejectsNonFiniteGazeWithoutPoisoningItsSpring() {
+    var model = QualityTurnModel()
+    #expect(model.stepPitch(gazeY: .nan, deltaTime: 1.0 / 30.0).isFinite)
+    #expect(settlePitch(&model, gazeY: 0.9) > 0.9)
+}
+
 @Test @MainActor func currentGazeTargetReflectsExternalTarget() async throws {
     let engine = try await CharacterEngine.make(image: syntheticCharacterImage())
     #expect(engine.currentGazeTarget == nil)
     engine.externalGazeTarget = SIMD2(0.4, -0.1)
     #expect(engine.currentGazeTarget == SIMD2(0.4, -0.1))
+    engine.externalGazeTarget = SIMD2(.nan, 0)
+    #expect(engine.currentGazeTarget == nil)
+    engine.viewAngleYOverride = .nan
+    #expect(engine.parameters(at: 0)[.angleY]?.isFinite == true)
+}
+
+@Test func gazeMappingReachesEveryImageEdgeFromAnOffCenterHead() {
+    let imageSize = SIMD2<Float>(200, 500)
+    let headCenter = SIMD2<Float>(100, 75)
+    #expect(CharacterEngine.normalizedGazeTarget(
+        imagePoint: SIMD2(100, 0), headCenter: headCenter, imageSize: imageSize
+    ).y == 1)
+    #expect(CharacterEngine.normalizedGazeTarget(
+        imagePoint: SIMD2(100, 500), headCenter: headCenter, imageSize: imageSize
+    ).y == -1)
+    #expect(CharacterEngine.normalizedGazeTarget(
+        imagePoint: SIMD2(0, 75), headCenter: headCenter, imageSize: imageSize
+    ).x == -1)
+    #expect(CharacterEngine.normalizedGazeTarget(
+        imagePoint: SIMD2(200, 75), headCenter: headCenter, imageSize: imageSize
+    ).x == 1)
 }
 
 // MARK: - Quality registration layout
@@ -276,11 +335,22 @@ private func expectNeckAligned(
         sideFileName: "side.png"
     )
     let quality = try QualityCharacterEngine(archive: archive)
+    #expect(quality.front.viewAngleXOverride == 0)
+    #expect(quality.front.viewAngleYOverride == 0)
+    #expect(quality.side.viewAngleYOverride == 0)
     quality.viewTurn = -1
     #expect(quality.sideBlend == 0) // no silent mirroring on the unsupported side
     quality.viewTurn = 1
     #expect(quality.sideBlend == 1)
     #expect(quality.front.viewAngleXOverride == 20)
+    quality.viewTurn = 0
+    quality.viewPitch = 1
+    #expect(quality.front.viewAngleYOverride == 6)
+    #expect(quality.side.viewAngleYOverride == 0)
+    quality.viewTurn = 0.6
+    #expect(abs((quality.front.viewAngleYOverride ?? -1) - 3) < 0.001)
+    quality.viewTurn = 1
+    #expect(quality.front.viewAngleYOverride == 0)
     quality.viewTurn = -0.35
     #expect(quality.sideBlend == 0)
     #expect(quality.front.viewAngleXOverride == -20)
@@ -288,7 +358,37 @@ private func expectNeckAligned(
     quality.viewTurn = 0.5
     #expect(abs(quality.sideBlend - 0.5) < 0.001)
     #expect(quality.front.viewAngleXOverride == 0)
+    #expect(quality.front.viewAngleYOverride == nil)
+    #expect(quality.side.viewAngleYOverride == nil)
     #expect(quality.front.avatar.rig == archive.front.rig)
+}
+
+@Test @MainActor func qualityEngineAppliesPersisted2DModeDuringInitialization() async throws {
+    var archive = try await AutoRigPipeline().makeQualityArchive(
+        front: syntheticCharacterImage(), side: syntheticCharacterImage(),
+        sideDirection: .right, sideFileName: "side.png"
+    )
+    archive.preferredPresentationMode = .twoD
+    let quality = try QualityCharacterEngine(archive: archive)
+    #expect(quality.hybrid3DEnabled == false)
+    #expect(quality.front.viewAngleXOverride == 0)
+    #expect(quality.front.viewAngleYOverride == nil)
+    #expect(quality.side.viewAngleYOverride == nil)
+}
+
+@Test @MainActor func qualityEngineSanitizesNonFinitePublicInputs() async throws {
+    let archive = try await AutoRigPipeline().makeQualityArchive(
+        front: syntheticCharacterImage(), side: syntheticCharacterImage(),
+        sideDirection: .right, sideFileName: "side.png"
+    )
+    let quality = try QualityCharacterEngine(archive: archive)
+    quality.automaticTurn = false
+    quality.viewTurn = .nan
+    quality.viewPitch = .nan
+    quality.externalGazeTarget = SIMD2(.nan, 0)
+    #expect(quality.viewTurn == 0)
+    #expect(quality.viewPitch == 0)
+    #expect(quality.externalGazeTarget == nil)
 }
 
 @Test @MainActor func legacyQuality2DLeavesPerspectiveYawUnforced() async throws {

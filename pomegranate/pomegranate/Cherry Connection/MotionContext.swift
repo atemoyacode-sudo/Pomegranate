@@ -16,6 +16,9 @@ struct MotionContext {
     /// the legacy sine-wave mouth flap whenever this is `nil`, so passing it is purely additive
     /// and never required for existing behavior.
     var speechEnergy: Double? = nil
+    /// Optional, data-driven performance cue for panel evasion. The controller owns panel
+    /// movement; this value only lets Cherry Connection add a small body/gaze performance.
+    var evasionCue: EvasionMotionCue? = nil
 
     /// The context matching the previous, context-free `CherryConnection` behavior. Used as the
     /// default for every overload that does not take an explicit context.

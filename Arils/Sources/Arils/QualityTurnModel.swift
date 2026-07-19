@@ -3,8 +3,8 @@ import Foundation
 import ArilsCore
 import ArilsRig
 
-/// Pure logic behind automatic view turning: maps the gaze target's horizontal
-/// position to a `viewTurn` value.
+/// Pure logic behind automatic view turning: maps the gaze target to horizontal
+/// `viewTurn` and vertical `viewPitch` values.
 ///
 /// - A **dead zone** keeps the character frontal while the target is near
 ///   center, so small gaze wander never flickers the profile in and out.
@@ -21,6 +21,11 @@ struct QualityTurnModel {
     /// |gazeX| at which the turn saturates to the full profile.
     var fullTurnAt: Float = 0.75
     private var spring = SpringDamper(value: 0, frequency: 1.1, dampingRatio: 1.0)
+    /// Vertical tracking starts sooner than a profile turn because it never
+    /// crosses to a different reference image.
+    var pitchDeadZone: Float = 0.16
+    var fullPitchAt: Float = 0.72
+    private var pitchSpring = SpringDamper(value: 0, frequency: 1.1, dampingRatio: 1.0)
 
     /// Current smoothed turn value (matches `QualityCharacterEngine.viewTurn`).
     var value: Float { spring.value }
@@ -35,7 +40,7 @@ struct QualityTurnModel {
     ) -> Float {
         let direction: Float = sideDirection == .right ? 1 : -1
         let target: Float
-        if let gazeX {
+        if let gazeX, gazeX.isFinite {
             // Positive when looking toward the side we actually have art for.
             let towardSupportedSide = gazeX * direction
             if towardSupportedSide >= 0 {
@@ -51,5 +56,24 @@ struct QualityTurnModel {
             target = 0
         }
         return spring.step(toward: target, deltaTime: deltaTime)
+    }
+
+    /// Advances vertical tracking. `gazeY` follows the public gaze convention
+    /// (-1...1, positive = up); the result uses the same normalized range.
+    @discardableResult
+    mutating func stepPitch(gazeY: Float?, deltaTime: Float) -> Float {
+        let target: Float
+        if let gazeY, gazeY.isFinite {
+            let sign: Float = gazeY < 0 ? -1 : 1
+            target = Interpolation.smoothstep(pitchDeadZone, fullPitchAt, abs(gazeY)) * sign
+        } else {
+            target = 0
+        }
+        return pitchSpring.step(toward: target, deltaTime: deltaTime)
+    }
+
+    mutating func snap(turn: Float, pitch: Float) {
+        spring.snap(to: turn.isFinite ? min(max(turn, -1), 1) : 0)
+        pitchSpring.snap(to: pitch.isFinite ? min(max(pitch, -1), 1) : 0)
     }
 }

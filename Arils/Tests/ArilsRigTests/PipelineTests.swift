@@ -160,6 +160,110 @@ import ArilsCore
     #expect(layout.confidence > 0.2)
 }
 
+@Test func animeEstimatorFindsSlightlyTurnedFace() async {
+    // Regression: on a slightly turned (three-quarter) drawing, the head-mask
+    // centroid sits inside the hair mass, right of the actual face axis.
+    // Splitting the eye search at that centroid used to put both eyes into
+    // one half (the "left eye" landed between the real eyes) and left the
+    // other half grabbing hair contrast.
+    let bitmap = SyntheticTurnedCharacter.bitmap()
+    let context = AnalysisContext(originalImage: bitmap.cgImage()!, analysis: bitmap)
+    let mask = await AlphaSubjectMaskProvider().mask(for: context)
+    #expect(mask != nil)
+    guard let mask else { return }
+
+    let layout = await AnimeFaceEstimator().estimateLayout(context: context, subjectMask: mask)
+    #expect(layout != nil)
+    guard let layout else { return }
+
+    let eyeLeft = SIMD2(Float(layout.eyeLeftRect.midX), Float(layout.eyeLeftRect.midY))
+    let eyeRight = SIMD2(Float(layout.eyeRightRect.midX), Float(layout.eyeRightRect.midY))
+    #expect(simd_distance(eyeLeft, SyntheticTurnedCharacter.eyeLeftCenter) < 12)
+    #expect(simd_distance(eyeRight, SyntheticTurnedCharacter.eyeRightCenter) < 12)
+    #expect(layout.eyeLeftRect.intersection(layout.eyeRightRect).isNull)
+
+    let mouth = SIMD2(Float(layout.mouthRect.midX), Float(layout.mouthRect.midY))
+    #expect(simd_distance(mouth, SyntheticTurnedCharacter.mouthCenter) < 18)
+}
+
+@Test func animeEstimatorDoesNotRigTheCollarAsTheMouth() async throws {
+    let bitmap = SyntheticCharacter.bitmapWithStrongCollarDecoy()
+    let context = AnalysisContext(originalImage: bitmap.cgImage()!, analysis: bitmap)
+    let layout = try #require(await AnimeFaceEstimator().estimateLayout(
+        context: context,
+        subjectMask: bitmap.alphaPlane()
+    ))
+
+    let mouth = SIMD2(Float(layout.mouthRect.midX), Float(layout.mouthRect.midY))
+    #expect(simd_distance(mouth, SyntheticCharacter.mouthCenter) < 12)
+    #expect(layout.mouthRect.maxY < 120)
+}
+
+@Test func flatOpaqueBackgroundIsSeparatedBeforeFaceEstimation() async throws {
+    let bitmap = SyntheticCharacter.bitmapOnOpaqueBackground()
+    let context = AnalysisContext(originalImage: bitmap.cgImage()!, analysis: bitmap)
+
+    let alphaMask = await AlphaSubjectMaskProvider().mask(for: context)
+    #expect(alphaMask == nil)
+
+    let mask = await BorderBackgroundSubjectMaskProvider().mask(for: context)
+    #expect(mask != nil)
+    guard let mask else { return }
+    #expect(mask[0, 0] == 0)
+    #expect(mask[Int(SyntheticCharacter.headCenter.x), Int(SyntheticCharacter.headCenter.y)] == 1)
+
+    let avatar = try await AutoRigPipeline(
+        maskProviders: [BorderBackgroundSubjectMaskProvider()]
+    ).makeAvatar(from: bitmap.cgImage()!)
+    let head = try #require(avatar.rig.firstPart(ofKind: .head))
+    let leftEye = try #require(avatar.rig.firstPart(ofKind: .eyeLeft))
+    let rightEye = try #require(avatar.rig.firstPart(ofKind: .eyeRight))
+    #expect(head.rect.width < CGFloat(bitmap.width) * 0.8)
+    let overlap = leftEye.rect.intersection(rightEye.rect)
+    #expect(overlap.isNull || overlap.width < 1)
+}
+
+@Test func tallLongHairDoesNotMoveTheHeadOrEyesIntoTheTorso() async throws {
+    let bitmap = SyntheticCharacter.tallLongHairedBitmapOnOpaqueBackground()
+    let avatar = try await AutoRigPipeline(
+        maskProviders: [BorderBackgroundSubjectMaskProvider()]
+    ).makeAvatar(from: bitmap.cgImage()!)
+    let head = try #require(avatar.rig.firstPart(ofKind: .head))
+    let leftEye = try #require(avatar.rig.firstPart(ofKind: .eyeLeft))
+    let rightEye = try #require(avatar.rig.firstPart(ofKind: .eyeRight))
+
+    #expect(head.rect.maxY < CGFloat(bitmap.height) * 0.4)
+    #expect(abs(leftEye.rect.midY - CGFloat(SyntheticCharacter.eyeLeftCenter.y)) < 24)
+    #expect(abs(rightEye.rect.midY - CGFloat(SyntheticCharacter.eyeRightCenter.y)) < 24)
+    #expect(leftEye.rect.intersection(rightEye.rect).isNull)
+}
+
+@Test func compactTallHatKeepsTheLegacyLowerEyeBand() async throws {
+    let bitmap = SyntheticCharacter.bitmapWithTallHat()
+    let mask = bitmap.alphaPlane()
+    let context = AnalysisContext(originalImage: bitmap.cgImage()!, analysis: bitmap)
+    let layout = try #require(await AnimeFaceEstimator().estimateLayout(context: context, subjectMask: mask))
+
+    let expectedLeft = SIMD2(SyntheticCharacter.eyeLeftCenter.x, SyntheticCharacter.eyeLeftCenter.y + 25)
+    let expectedRight = SIMD2(SyntheticCharacter.eyeRightCenter.x, SyntheticCharacter.eyeRightCenter.y + 25)
+    let actualLeft = SIMD2(Float(layout.eyeLeftRect.midX), Float(layout.eyeLeftRect.midY))
+    let actualRight = SIMD2(Float(layout.eyeRightRect.midX), Float(layout.eyeRightRect.midY))
+    #expect(simd_distance(actualLeft, expectedLeft) < 20)
+    #expect(simd_distance(actualRight, expectedRight) < 20)
+}
+
+@Test func missingSubjectMaskReportsSubjectNotFound() async {
+    let pipeline = AutoRigPipeline(maskProviders: [])
+    do {
+        _ = try await pipeline.makeAvatar(from: SyntheticCharacter.cgImage())
+        Issue.record("Expected subjectNotFound when no mask provider can isolate the subject")
+    } catch let error as RiggingError {
+        #expect(error == .subjectNotFound)
+    } catch {
+        Issue.record("Unexpected error: \(error)")
+    }
+}
+
 @Test func alphaMaskProviderRejectsOpaqueImages() async {
     var opaque = Bitmap(width: 32, height: 32)
     for y in 0..<32 {
@@ -170,6 +274,15 @@ import ArilsCore
     let context = AnalysisContext(originalImage: opaque.cgImage()!, analysis: opaque)
     let mask = await AlphaSubjectMaskProvider().mask(for: context)
     #expect(mask == nil)
+}
+
+@Test func compositeFaceEstimatorRejectsLowConfidenceFallbacks() async {
+    let bitmap = SyntheticCharacter.bitmap()
+    let context = AnalysisContext(originalImage: bitmap.cgImage()!, analysis: bitmap)
+    let mask = bitmap.alphaPlane()
+    let estimator = CompositeFaceEstimator(estimators: [LowConfidenceFaceEstimator()])
+    let layout = await estimator.estimateLayout(context: context, subjectMask: mask)
+    #expect(layout == nil)
 }
 
 @Test func disconnectedSubjectCandidatesCanBeIsolated() {
@@ -286,16 +399,128 @@ private struct CountingFaceEstimator: FaceLayoutEstimating {
     }
 }
 
+private struct LowConfidenceFaceEstimator: FaceLayoutEstimating {
+    func estimateLayout(context: AnalysisContext, subjectMask: FloatPlane) async -> FaceLayout? {
+        FaceLayout(
+            headRect: CGRect(x: 45, y: 15, width: 110, height: 120),
+            eyeLeftRect: CGRect(x: 63, y: 77, width: 24, height: 16),
+            eyeRightRect: CGRect(x: 113, y: 77, width: 24, height: 16),
+            mouthRect: CGRect(x: 90, y: 108, width: 20, height: 8),
+            confidence: 0.19
+        )
+    }
+}
+
+@Test func faceLayoutReviewFlagsTorsoFeaturesEvenWhenEstimatorIsConfident() {
+    let layout = FaceLayout(
+        headRect: CGRect(x: 30, y: 10, width: 140, height: 330),
+        eyeLeftRect: CGRect(x: 65, y: 230, width: 24, height: 16),
+        eyeRightRect: CGRect(x: 112, y: 230, width: 24, height: 16),
+        mouthRect: CGRect(x: 90, y: 300, width: 20, height: 8),
+        confidence: 0.99
+    )
+    let review = FaceLayoutReviewer.review(
+        layout: layout,
+        subjectMask: FloatPlane(width: 100, height: 250, fill: 1),
+        imageWidth: 200,
+        imageHeight: 500
+    )
+    #expect(review.requiresReview)
+    #expect(review.issues.contains(.headExtendsTooLow))
+    #expect(review.issues.contains(.headIsTooLarge))
+    #expect(review.confidence < layout.confidence)
+}
+
+@Test func faceLayoutReviewAcceptsPlausibleGeometry() {
+    let layout = FaceLayout(
+        headRect: CGRect(x: 45, y: 15, width: 110, height: 120),
+        eyeLeftRect: CGRect(x: 63, y: 70, width: 24, height: 16),
+        eyeRightRect: CGRect(x: 113, y: 70, width: 24, height: 16),
+        mouthRect: CGRect(x: 90, y: 105, width: 20, height: 8),
+        confidence: 0.7
+    )
+    let review = FaceLayoutReviewer.review(
+        layout: layout,
+        subjectMask: FloatPlane(width: 100, height: 250, fill: 1),
+        imageWidth: 200,
+        imageHeight: 500
+    )
+    #expect(!review.requiresReview)
+    #expect(review.issues.isEmpty)
+}
+
+@Test func faceProposalUsesDedicatedHighResolutionAnalysis() async throws {
+    let counter = FaceAnalysisSizeRecorder()
+    let pipeline = AutoRigPipeline(
+        options: .init(analysisMaxDimension: 64, faceAnalysisMaxDimension: 192),
+        faceEstimator: RecordingFaceEstimator(recorder: counter)
+    )
+    _ = try await pipeline.faceLayoutProposal(from: SyntheticCharacter.cgImage())
+    let size = await counter.read()
+    #expect(max(size.width, size.height) == 192)
+}
+
+@Test func manualFaceLayoutBypassesEstimatorAndBuildsAtSuppliedHead() async throws {
+    let counter = FaceEstimatorCallCounter()
+    let pipeline = AutoRigPipeline(faceEstimator: CountingFaceEstimator(counter: counter))
+    let layout = FaceLayout(
+        headRect: CGRect(x: 48, y: 18, width: 104, height: 116),
+        eyeLeftRect: CGRect(x: 65, y: 72, width: 22, height: 14),
+        eyeRightRect: CGRect(x: 113, y: 72, width: 22, height: 14),
+        mouthRect: CGRect(x: 91, y: 106, width: 18, height: 7),
+        confidence: 0.1
+    )
+    let avatar = try await pipeline.makeAvatar(
+        from: SyntheticCharacter.cgImage(),
+        faceLayout: layout
+    )
+    #expect(await counter.read() == 0)
+    #expect(avatar.rig.firstPart(ofKind: .head)?.rect == layout.headRect)
+}
+
+private actor FaceAnalysisSizeRecorder {
+    private var size = (width: 0, height: 0)
+    func record(width: Int, height: Int) { size = (width, height) }
+    func read() -> (width: Int, height: Int) { size }
+}
+
+private struct RecordingFaceEstimator: FaceLayoutEstimating {
+    let recorder: FaceAnalysisSizeRecorder
+
+    func estimateLayout(context: AnalysisContext, subjectMask: FloatPlane) async -> FaceLayout? {
+        await recorder.record(width: context.analysis.width, height: context.analysis.height)
+        let width = CGFloat(context.originalImage.width)
+        let height = CGFloat(context.originalImage.height)
+        return FaceLayout(
+            headRect: CGRect(x: width * 0.2, y: height * 0.05, width: width * 0.6, height: height * 0.45),
+            eyeLeftRect: CGRect(x: width * 0.32, y: height * 0.22, width: width * 0.12, height: height * 0.07),
+            eyeRightRect: CGRect(x: width * 0.56, y: height * 0.22, width: width * 0.12, height: height * 0.07),
+            mouthRect: CGRect(x: width * 0.43, y: height * 0.38, width: width * 0.14, height: height * 0.05),
+            confidence: 0.8
+        )
+    }
+}
+
 @Test func qualityBuildReusesTheFrontPlanInsteadOfEstimatingItAgain() async throws {
     let counter = FaceEstimatorCallCounter()
     let pipeline = AutoRigPipeline(faceEstimator: CountingFaceEstimator(counter: counter))
-    _ = try await pipeline.makeQualityArchive(
+    let archive = try await pipeline.makeQualityArchive(
         front: SyntheticCharacter.cgImage(), side: SyntheticCharacter.cgImage(),
         sideDirection: .right, sideFileName: "side.png"
     )
     // Pair assessment evaluates front+side once, then each avatar build once.
     // A fifth call would mean the depth-rig plan was recomputed separately.
     #expect(await counter.read() == 4)
+
+    // The production Quality path must apply the face-scale cap, not merely
+    // expose it on BindingSynthesizer for direct callers.
+    let head = try #require(archive.front.rig.firstPart(ofKind: .head))
+    let leftEye = try #require(archive.front.rig.firstPart(ofKind: .eyeLeft))
+    let rightEye = try #require(archive.front.rig.firstPart(ofKind: .eyeRight))
+    let headWidth = Float(head.rect.width)
+    let eyeSpan = abs(Float(rightEye.rect.midX - leftEye.rect.midX))
+    let expectedCap = min(headWidth * 0.40, max(headWidth * 0.22, eyeSpan))
+    #expect(head.mesh.depths.allSatisfy { $0 <= expectedCap + 0.001 })
 }
 
 @Test func sameCharacterConfidenceIsHighForAnIdenticalImagePair() async throws {
@@ -430,6 +655,8 @@ private func makePlan() async -> (PartPlan, Bitmap, FloatPlane) {
     // Sizes match the planned rects.
     #expect(layers.head.width == Int(plan.headRect.maxX.rounded(.up)) - Int(plan.headRect.minX))
     #expect(layers.body.width > 0 && layers.body.height > 0)
+    #expect(layers.neckSeam.width == Int(plan.neckSeamRect.maxX.rounded(.up)) - Int(plan.neckSeamRect.minX))
+    #expect(layers.neckSeam.height == Int(plan.neckSeamRect.maxY.rounded(.up)) - Int(plan.neckSeamRect.minY))
 
     // Head layer is transparent below the neck line.
     let neckLocalY = Int(plan.neckY) - Int(plan.headRect.minY)
@@ -443,6 +670,16 @@ private func makePlan() async -> (PartPlan, Bitmap, FloatPlane) {
     let collarProbeY = Int(plan.neckY) - 2 - Int(plan.subjectRect.minY)
     let collarProbeX = Int(plan.headRect.midX) - Int(plan.subjectRect.minX)
     #expect(layers.body.alpha(x: collarProbeX, y: collarProbeY) > 0.2)
+
+    // The real source seam covers the synthesized collar backing, while its
+    // rectangular outer corners are feathered away.
+    let seamProbeX = Int(plan.headRect.midX - plan.neckSeamRect.minX)
+    let seamProbeY = Int(plan.neckY - plan.neckSeamRect.minY)
+    #expect(layers.neckSeam.alpha(x: seamProbeX, y: seamProbeY) > 0.2)
+    #expect(layers.neckSeam.alpha(x: 0, y: 0) < 0.05)
+    let sourceSeam = bitmap.rgba(x: Int(plan.headRect.midX), y: Int(plan.neckY))
+    let extractedSeam = layers.neckSeam.rgba(x: seamProbeX, y: seamProbeY)
+    #expect(simd_reduce_max(simd_abs(sourceSeam - extractedSeam)) < 0.02)
 
     // Body is transparent where the upper head was (above the collar).
     let headProbeY = Int(plan.headRect.minY) + 6 - Int(plan.subjectRect.minY)
@@ -476,8 +713,9 @@ private func makePlan() async -> (PartPlan, Bitmap, FloatPlane) {
     let (plan, _, _) = await makePlan()
     let rig = BindingSynthesizer.makeRig(plan: plan)
 
-    #expect(rig.parts.count == 5)
+    #expect(rig.parts.count == 6)
     #expect(rig.firstPart(ofKind: .head)?.parentID == "body")
+    #expect(rig.part(withID: "neckSeam")?.parentID == "body")
     #expect(rig.firstPart(ofKind: .eyeLeft)?.parentID == "head")
     #expect(rig.firstPart(ofKind: .mouth)?.parentID == "head")
     #expect(!rig.physics.channels.isEmpty)
@@ -488,8 +726,28 @@ private func makePlan() async -> (PartPlan, Bitmap, FloatPlane) {
         #expect(part.pivot.y >= 0 && part.pivot.y <= 1)
     }
     let order = rig.partsInDrawOrder.map(\.id)
+    #expect(order.firstIndex(of: "body")! < order.firstIndex(of: "neckSeam")!)
+    #expect(order.firstIndex(of: "neckSeam")! < order.firstIndex(of: "head")!)
     #expect(order.firstIndex(of: "body")! < order.firstIndex(of: "head")!)
     #expect(order.firstIndex(of: "head")! < order.firstIndex(of: "eyeLeft")!)
+
+    // The seam's upper center follows pitch, but the real neck row and side
+    // edges remain fixed so it bridges rather than creating another cut.
+    let seam = rig.part(withID: "neckSeam")!
+    let evaluator = DeformationEvaluator(rig: rig)
+    let rest = evaluator.evaluate(parameters: [:])[seam.id]!
+    let pitched = evaluator.evaluate(parameters: [.angleY: 6])[seam.id]!
+    let topCenter = 8 // 17 columns, first row center
+    #expect(pitched[topCenter].y < rest[topCenter].y - 1)
+    let neckCenter = seam.mesh.vertices.indices.min {
+        let left = abs(seam.mesh.vertices[$0].x - Float(seam.rect.midX))
+            + abs(seam.mesh.vertices[$0].y - Float(plan.neckY))
+        let right = abs(seam.mesh.vertices[$1].x - Float(seam.rect.midX))
+            + abs(seam.mesh.vertices[$1].y - Float(plan.neckY))
+        return left < right
+    }!
+    #expect(simd_distance(rest[neckCenter], pitched[neckCenter]) < 0.001)
+    #expect(simd_distance(rest[0], pitched[0]) < 0.001)
 }
 
 @Test func avatarArchiveRoundTrips() async throws {
@@ -504,6 +762,21 @@ private func makePlan() async -> (PartPlan, Bitmap, FloatPlane) {
         #expect(texture.width == avatar.textures[partID]!.width)
         #expect(texture.height == avatar.textures[partID]!.height)
     }
+}
+
+@Test func archiveLoadRemovesTheObsoleteNeckForegroundBand() async throws {
+    var avatar = try await AutoRigPipeline().makeAvatar(from: SyntheticCharacter.cgImage())
+    var obsolete = avatar.rig.firstPart(ofKind: .body)!
+    obsolete.id = "neckForeground"
+    obsolete.kind = .accessory
+    obsolete.zOrder = 15
+    avatar.rig.parts.append(obsolete)
+    avatar.textures[obsolete.id] = avatar.textures["body"]
+
+    let restored = try AvatarArchive(data: AvatarArchive(avatar: avatar).data()).makeAvatar()
+    #expect(restored.rig.part(withID: "neckForeground") == nil)
+    #expect(restored.textures["neckForeground"] == nil)
+    #expect(restored.rig.parts.count == 6)
 }
 
 @Test func archiveRoundTripPreservesPremultipliedPixels() async throws {
@@ -563,11 +836,303 @@ private func makePlan() async -> (PartPlan, Bitmap, FloatPlane) {
     #expect(sharpened.body.alpha(x: 8, y: 12) < 0.02)
 }
 
+@Test func collarRepairDoesNotRetainStaticHairAndPreservesSoftAlpha() {
+    var source = Bitmap(width: 16, height: 16)
+    for y in 0..<16 {
+        for x in 0..<16 {
+            source.setRGBA(x: x, y: y, SIMD4(0.9, 0.2, 0.2, 1))
+        }
+    }
+    var mask = FloatPlane(width: 16, height: 16, fill: 1)
+    // x=3 is a strand that ends at the neck. The narrow side-underpaint band
+    // now covers it with a low-frequency palette so head yaw does not uncover
+    // a straight transparent slit.
+    for y in 9..<16 { mask[3, y] = 0 }
+    // x=6 exercises the ordinary fallback fade near the center.
+    for y in 9..<16 { mask[6, y] = 0 }
+    // A broad soft-alpha patch around x=10 lets the low-frequency sample keep
+    // the premultiplied alpha instead of averaging mostly opaque neighbors.
+    for y in 9..<13 {
+        for x in 8...12 {
+            mask[x, y] = 0.5
+            source.setRGBA(x: x, y: y, SIMD4(0.45, 0.10, 0.10, 0.5))
+        }
+    }
+    let plan = PartPlan(
+        imageWidth: 16,
+        imageHeight: 16,
+        subjectRect: CGRect(x: 0, y: 0, width: 16, height: 16),
+        headRect: CGRect(x: 2, y: 1, width: 12, height: 8),
+        eyeLeftRect: CGRect(x: 4, y: 3, width: 3, height: 2),
+        eyeRightRect: CGRect(x: 9, y: 3, width: 3, height: 2),
+        mouthRect: CGRect(x: 6, y: 6, width: 4, height: 2),
+        collarHeight: 4
+    )
+
+    let layers = LayerFactory.extract(source: source, subjectMask: mask, plan: plan)
+    #expect(layers.body.alpha(x: 3, y: 5) > 0.5)
+    #expect(layers.body.alpha(x: 3, y: 8) > 0.5)
+    #expect(layers.body.alpha(x: 6, y: 5) < 0.05)
+    #expect(layers.body.alpha(x: 6, y: 8) > 0.8)
+    #expect(layers.body.alpha(x: 10, y: 8) > 0.3)
+    #expect(layers.body.alpha(x: 10, y: 8) < 0.7)
+}
+
+@Test func collarRepairRemovesHighFrequencyVerticalStripes() {
+    var source = Bitmap(width: 64, height: 64)
+    for y in 0..<64 {
+        for x in 0..<64 {
+            let bright: Float = x.isMultiple(of: 2) ? 0.95 : 0.08
+            source.setRGBA(x: x, y: y, SIMD4(bright, bright, bright, 1))
+        }
+    }
+    let mask = FloatPlane(width: 64, height: 64, fill: 1)
+    let plan = PartPlan(
+        imageWidth: 64,
+        imageHeight: 64,
+        subjectRect: CGRect(x: 0, y: 0, width: 64, height: 64),
+        headRect: CGRect(x: 10, y: 4, width: 44, height: 38),
+        eyeLeftRect: CGRect(x: 20, y: 20, width: 8, height: 5),
+        eyeRightRect: CGRect(x: 36, y: 20, width: 8, height: 5),
+        mouthRect: CGRect(x: 27, y: 32, width: 10, height: 4),
+        collarHeight: 8
+    )
+
+    let layers = LayerFactory.extract(source: source, subjectMask: mask, plan: plan)
+    var maximumAdjacentDelta: Float = 0
+    for x in 25..<39 {
+        maximumAdjacentDelta = max(
+            maximumAdjacentDelta,
+            abs(layers.body.luminance(x: x, y: 40) - layers.body.luminance(x: x - 1, y: 40))
+        )
+    }
+    #expect(maximumAdjacentDelta < 0.05)
+}
+
+@Test func headTextureHasTransparentHorizontalSamplerGutters() async {
+    let (plan, bitmap, mask) = await makePlan()
+    let layers = LayerFactory.extract(source: bitmap, subjectMask: mask, plan: plan)
+    for y in stride(from: 0, to: layers.head.height, by: max(1, layers.head.height / 9)) {
+        #expect(layers.head.alpha(x: 0, y: y) < 0.01)
+        #expect(layers.head.alpha(x: layers.head.width - 1, y: y) < 0.01)
+    }
+}
+
+@Test func headTextureKeepsSoftNeckOverlapInsteadOfExposingTheBackingRepair() {
+    var source = Bitmap(width: 16, height: 16)
+    for y in 0..<source.height {
+        for x in 0..<source.width {
+            source.setRGBA(x: x, y: y, SIMD4(0.9, 0.2, 0.2, 1))
+        }
+    }
+    let mask = FloatPlane(width: 16, height: 16, fill: 1)
+    let plan = PartPlan(
+        imageWidth: 16,
+        imageHeight: 16,
+        subjectRect: CGRect(x: 0, y: 0, width: 16, height: 16),
+        headRect: CGRect(x: 2, y: 1, width: 12, height: 8),
+        eyeLeftRect: CGRect(x: 4, y: 3, width: 3, height: 2),
+        eyeRightRect: CGRect(x: 9, y: 3, width: 3, height: 2),
+        mouthRect: CGRect(x: 6, y: 6, width: 4, height: 2),
+        collarHeight: 4
+    )
+
+    let layers = LayerFactory.extract(source: source, subjectMask: mask, plan: plan)
+    let bottomCenterAlpha = layers.head.alpha(
+        x: layers.head.width / 2,
+        y: layers.head.height - 1
+    )
+    #expect(bottomCenterAlpha > 0.3)
+    #expect(bottomCenterAlpha < 0.4)
+}
+
+@Test func mlMaskIsLimitedToHiddenBackingInsteadOfTheFaceBand() async throws {
+    let (plan, bitmap, mask) = await makePlan()
+    let request = try #require(LayerFactory.occlusionInpaintingRequest(
+        source: bitmap,
+        subjectMask: mask,
+        plan: plan
+    ))
+    let requestMask = try #require(Bitmap(image: request.maskImage))
+    let eyeX = Int(plan.eyeLeftRect.midX)
+    let eyeY = Int(plan.eyeLeftRect.midY)
+    let collarX = Int(plan.headRect.midX)
+    let collarY = Int(plan.neckY) - 1
+    #expect(requestMask.luminance(x: eyeX, y: eyeY) < 0.01)
+    #expect(requestMask.luminance(x: collarX, y: collarY) > 0.99)
+}
+
+@Test func underpaintEnvelopeKeepsItsBoundaryBehindTheMaximumSupportedPose() async {
+    let (plan, _, _) = await makePlan()
+    let envelope = LayerFactory.underpaintEnvelope(for: plan)
+
+    #expect(envelope.maximumHorizontalDisplacement > 0)
+    #expect(envelope.maximumVerticalDisplacement > 0)
+    #expect(envelope.horizontalOpaqueDepth > envelope.maximumHorizontalDisplacement + 3.9)
+    #expect(envelope.verticalOpaqueDepth > envelope.maximumVerticalDisplacement + 3.9)
+    #expect(envelope.horizontalExtent > envelope.horizontalOpaqueDepth)
+
+    let sampleY = Int(plan.headRect.midY)
+    let maximumRevealX = Int(
+        plan.headRect.minX
+            + CGFloat(envelope.maximumHorizontalDisplacement + envelope.safetyPixels * 0.5)
+    )
+    let hiddenBoundaryX = Int(
+        plan.headRect.minX
+            + CGFloat(envelope.horizontalExtent + 1)
+    )
+    #expect(LayerFactory.underpaintWeights(
+        x: maximumRevealX,
+        y: sampleY,
+        plan: plan
+    ).side > 0.999)
+    #expect(LayerFactory.underpaintWeights(
+        x: hiddenBoundaryX,
+        y: sampleY,
+        plan: plan
+    ).side < 0.001)
+
+    let pitchRevealY = Int(
+        plan.neckY
+            - CGFloat(envelope.maximumVerticalDisplacement + envelope.safetyPixels * 0.5)
+    )
+    #expect(LayerFactory.underpaintWeights(
+        x: Int(plan.headRect.midX),
+        y: pitchRevealY,
+        plan: plan
+    ).collar > 0.9)
+}
+
+@Test func underpaintEnvelopeContainsTheActualExtremeDepthRigDisplacement() async {
+    let (plan, _, _) = await makePlan()
+    var depth = DepthMap(width: plan.imageWidth, height: plan.imageHeight)
+    for y in 0..<depth.height {
+        for x in 0..<depth.width {
+            depth[x, y] = 1
+        }
+    }
+    let cap = BindingSynthesizer.recommendedHeadDepthCap(plan: plan)
+    let rig = BindingSynthesizer.makeDepthRig(
+        plan: plan,
+        depthMap: depth,
+        depthScalePixels: Float(plan.imageWidth),
+        maximumHeadDepthPixels: cap
+    )
+    let evaluator = DeformationEvaluator3D(rig: rig)
+    let rest = evaluator.evaluate(parameters: [:])["head"]!
+    let yaw = evaluator.evaluate(parameters: [
+        .angleX: SupportedHeadPose.maximumYawDegrees,
+    ])["head"]!
+    let pitch = evaluator.evaluate(parameters: [
+        .angleY: SupportedHeadPose.maximumPitchDegrees,
+    ])["head"]!
+    let maximumX = zip(rest, yaw).map { abs($1.x - $0.x) }.max() ?? 0
+    let maximumY = zip(rest, pitch).map { abs($1.y - $0.y) }.max() ?? 0
+    let envelope = LayerFactory.underpaintEnvelope(for: plan)
+
+    #expect(maximumX <= envelope.maximumHorizontalDisplacement + 0.001)
+    #expect(maximumY <= envelope.maximumVerticalDisplacement + 0.001)
+}
+
+@Test func mlMaskUsesTheSameMaximumPoseEnvelopeAsTheBodyBacking() async throws {
+    let (plan, bitmap, _) = await makePlan()
+    let fullSubject = FloatPlane(width: bitmap.width, height: bitmap.height, fill: 1)
+    let request = try #require(LayerFactory.occlusionInpaintingRequest(
+        source: bitmap,
+        subjectMask: fullSubject,
+        plan: plan
+    ))
+    let requestMask = try #require(Bitmap(image: request.maskImage))
+    let envelope = LayerFactory.underpaintEnvelope(for: plan)
+    let sampleY = Int(plan.headRect.midY)
+    let coveredX = Int(
+        plan.headRect.minX
+            + CGFloat(envelope.maximumHorizontalDisplacement + envelope.safetyPixels * 0.5)
+    )
+    let hiddenBoundaryX = Int(
+        plan.headRect.minX
+            + CGFloat(envelope.horizontalExtent + 1)
+    )
+
+    #expect(requestMask.luminance(x: coveredX, y: sampleY) > 0.99)
+    #expect(requestMask.luminance(x: hiddenBoundaryX, y: sampleY) < 0.01)
+}
+
+private actor InpaintingCallRecorder {
+    private var calls = 0
+    func record() { calls += 1 }
+    func count() -> Int { calls }
+}
+
+private enum StubInpaintingError: Error {
+    case unavailable
+    case encoding
+}
+
+private struct SolidGreenInpainter: OcclusionInpaintingProviding {
+    let recorder: InpaintingCallRecorder
+
+    func inpaint(_ request: OcclusionInpaintingRequest) async throws -> CGImage {
+        await recorder.record()
+        var bitmap = Bitmap(width: request.sourceImage.width, height: request.sourceImage.height)
+        for y in 0..<bitmap.height {
+            for x in 0..<bitmap.width {
+                bitmap.setRGBA(x: x, y: y, SIMD4(0.02, 0.95, 0.04, 1))
+            }
+        }
+        guard let image = bitmap.cgImage() else { throw StubInpaintingError.encoding }
+        return image
+    }
+}
+
+private struct FailingInpainter: OcclusionInpaintingProviding {
+    let recorder: InpaintingCallRecorder
+
+    func inpaint(_ request: OcclusionInpaintingRequest) async throws -> CGImage {
+        await recorder.record()
+        throw StubInpaintingError.unavailable
+    }
+}
+
+@Test func autoRigUsesInjectedInpaintingOnlyForBackingRepair() async throws {
+    let recorder = InpaintingCallRecorder()
+    let avatar = try await AutoRigPipeline(
+        occlusionInpainter: SolidGreenInpainter(recorder: recorder)
+    ).makeAvatar(from: SyntheticCharacter.cgImage())
+    #expect(await recorder.count() == 1)
+
+    let bodyTexture = try #require(avatar.textures["body"])
+    let body = try #require(Bitmap(image: bodyTexture))
+    var foundGeneratedBacking = false
+    for y in 0..<body.height {
+        for x in 0..<body.width {
+            let color = body.rgba(x: x, y: y)
+            if color.w > 0.1, color.y > color.x * 4, color.y > color.z * 4 {
+                foundGeneratedBacking = true
+                break
+            }
+        }
+        if foundGeneratedBacking { break }
+    }
+    #expect(foundGeneratedBacking)
+}
+
+@Test func failedInpaintingFallsBackWithoutFailingTheAvatarBuild() async throws {
+    let recorder = InpaintingCallRecorder()
+    let avatar = try await AutoRigPipeline(
+        occlusionInpainter: FailingInpainter(recorder: recorder)
+    ).makeAvatar(from: SyntheticCharacter.cgImage())
+    #expect(await recorder.count() == 1)
+    #expect(avatar.textures["body"] != nil)
+    #expect(avatar.textures["head"] != nil)
+    #expect(avatar.textures["neckSeam"] != nil)
+}
+
 @Test func autoRigPipelineProducesCompleteAvatar() async throws {
     let avatar = try await AutoRigPipeline().makeAvatar(from: SyntheticCharacter.cgImage())
     #expect(avatar.rig.imageWidth == SyntheticCharacter.size.width)
     #expect(avatar.rig.imageHeight == SyntheticCharacter.size.height)
-    #expect(avatar.rig.parts.count == 5)
+    #expect(avatar.rig.parts.count == 6)
     for part in avatar.rig.parts {
         #expect(avatar.textures[part.id] != nil, "missing texture for \(part.id)")
         #expect(part.mesh.vertexCount > 0)

@@ -1,14 +1,28 @@
-# Pomegranate v1.0.0
+# Pomegranate v1.1 Beta 1
 
 Pomegranate is a SwiftUI macOS prototype for an "awkward motion AI" companion: a small character that feels hesitant, alive, and responsive to simple state, voice, camera, and pet-window interactions.
 
 Pomegranate is an evolving research-oriented application rather than a polished commercial product. The project intentionally keeps the motion bridge readable: AI/core state flows through Cherry Connection before it reaches the renderers, and camera/microphone input stays inside trilobite Engine.
 
+## v1.1 Beta 1
+
+- Adds Arils 2D Quality and experimental 3D Quality rendering. 3D Quality is a
+  depth-assisted 2.5D effect with horizontal and vertical head motion, not a
+  reconstructed 3D model.
+- Improves automatic face layout review, subject selection, head/neck seam
+  repair, and hidden-region coverage for imported illustrations.
+- Adds optional localhost LaMa underpainting and Pet Evasion betas. Both are off
+  by default and retain non-ML or stationary fallbacks.
+
+Imported illustrations vary considerably, so extreme poses can still expose a
+seam or distorted detail. Rebuild an existing Arils avatar to apply the latest
+rigging and underpaint improvements.
+
 ## What Works
 
 - SwiftUI shape-only prototype character.
 - Four prepared official image characters.
-- Lightweight floating pet window.
+- Optional Pet Evasion beta that moves the floating pet away from an approaching pointer, then returns home (off by default).
 - Idle, thinking, listening, and surprised motion states.
 - Optional microphone listening reaction.
 - Optional camera face-position gaze and close-face surprise.
@@ -19,6 +33,7 @@ Pomegranate is an evolving research-oriented application rather than a polished 
 - Per-action approval cards for Codex commands, file changes, and extra permissions.
 - Fixed personalities for official characters and an editable personality for imported characters.
 - Optional local neural TTS server scripts.
+- Optional LaMa underpaint beta for imported Arils characters (off by default).
 
 ## Build
 
@@ -48,6 +63,27 @@ Irodori-TTS, and mlx-audio. These components and model weights are installed or
 downloaded separately and are not bundled with Pomegranate. See
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for license information.
 
+## Optional LaMa Underpaint Beta
+
+Arils always applies a deterministic low-frequency neck and side-reveal repair.
+The hidden coverage is derived from the maximum supported head pose, with an
+overlap that keeps the repair-mask boundary underneath the moving head.
+For a newly built Standard or 2D Quality avatar, an optional localhost LaMa
+helper can refine only those narrow hidden backing regions. It does not run
+during animation, and a missing or failed helper falls back to the standard
+repair without failing the rig build.
+
+```sh
+scripts/bootstrap-lama-inpainting.sh
+scripts/start-lama-inpainting.sh
+```
+
+Then enable `LaMa Underpaint BETA` in Pomegranate Settings > General and rebuild
+the imported character. The setting is off by default. Images are sent only to
+`127.0.0.1:8123`; LaMa, its Python wrapper, and model weights are installed or
+downloaded separately and are not bundled with Pomegranate. See
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
 ## Optional Codex Agent Mode
 
 Pomegranate stays sandboxed and connects to a Codex App Server running on localhost. Start it from a trusted workspace:
@@ -70,7 +106,7 @@ Before publishing or cutting a release, read [docs/PUBLISHING.md](docs/PUBLISHIN
 ## License
 
 Pomegranate is available under the [MIT License](LICENSE). Optional Neural TTS
-software and models remain subject to their respective licenses; see
+and LaMa software and models remain subject to their respective licenses; see
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Things Pomegranate Cannot Do
@@ -84,7 +120,7 @@ Pomegranate cannot:
 * explain every strange movement.
 * guarantee that every strange movement is intentional.
 
-At least not in v1.0.0.
+At least not in v1.1 Beta 1.
 
 ## Bug Reports
 

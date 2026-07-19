@@ -13,6 +13,9 @@ struct SavedPetCharacter: Codable {
     /// Serialized Arils `QualityAvatarArchive` (front + side views). Preferred
     /// over `arilsArchiveData` when present. Optional for the same reason.
     var qualityArchiveData: Data?
+    /// Imported characters persist their user-selected evasion style. Official characters ignore
+    /// this value and always resolve through the fixed catalog mapping.
+    var evasionStyle: EvasionStyle? = nil
 
     var image: NSImage? {
         guard let imageData else {
@@ -23,6 +26,13 @@ struct SavedPetCharacter: Codable {
 
     var officialCharacter: OfficialCharacter? {
         OfficialCharacterCatalog.exactCharacter(id: officialCharacterID)
+    }
+
+    var resolvedEvasionStyle: EvasionStyle {
+        PetEvasionStyleResolver.style(
+            officialCharacterID: officialCharacterID,
+            importedStyle: evasionStyle
+        )
     }
 }
 
@@ -52,7 +62,8 @@ enum PetCharacterStore {
             officialCharacterID: nil,
             officialExpression: nil,
             arilsArchiveData: arilsArchiveData,
-            qualityArchiveData: qualityArchiveData
+            qualityArchiveData: qualityArchiveData,
+            evasionStyle: PetEvasionStyleStore.importedStyle
         )
         try write(payload)
     }
@@ -64,8 +75,15 @@ enum PetCharacterStore {
             officialCharacterID: officialCharacterID,
             officialExpression: expression,
             arilsArchiveData: nil,
-            qualityArchiveData: nil
+            qualityArchiveData: nil,
+            evasionStyle: nil
         )
+        try write(payload)
+    }
+
+    static func updateImportedEvasionStyle(_ style: EvasionStyle) throws {
+        guard var payload = load(), payload.officialCharacterID == nil else { return }
+        payload.evasionStyle = style
         try write(payload)
     }
 

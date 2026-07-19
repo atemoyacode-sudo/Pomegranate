@@ -17,19 +17,43 @@ public final class QualityCharacterEngine {
     /// -1...1 view direction. The supplied side image is used only in its
     /// declared direction; the opposite direction stays frontal rather than
     /// silently mirroring asymmetric artwork.
-    public var viewTurn: Float = 0 {
-        didSet { updateViews() }
+    public var viewTurn: Float {
+        get { storedViewTurn }
+        set {
+            storedViewTurn = Self.normalized(newValue)
+            synchronizeManualTurnModel()
+            updateViews()
+        }
     }
 
-    /// When true (the default), `viewTurn` is driven automatically from the
-    /// gaze target: the character turns toward a pointer or external gaze
-    /// target that moves clearly to the supported side, and eases back to
-    /// frontal when it returns to center or disappears (see
+    /// -1...1 vertical view direction (positive = up). Pitch is reconstructed
+    /// from the frontal depth rig. It fades back to neutral while the supplied
+    /// profile image crossfades in because that reference contains no reliable
+    /// top/bottom geometry.
+    public var viewPitch: Float {
+        get { storedViewPitch }
+        set {
+            storedViewPitch = Self.normalized(newValue)
+            synchronizeManualTurnModel()
+            updateViews()
+        }
+    }
+
+    /// When true (the default), `viewTurn` and `viewPitch` are driven
+    /// automatically from the gaze target: the character turns toward a
+    /// pointer or external gaze target and eases back to frontal when it
+    /// returns to center or disappears (see
     /// `QualityTurnModel` for the dead zone/saturation behavior). Set false
-    /// to drive `viewTurn` manually.
+    /// to drive both axes manually.
     public var automaticTurn = true {
         didSet {
-            if automaticTurn != oldValue { updateTurnTimer() }
+            if automaticTurn != oldValue {
+                // Manual control may have moved far from the model's last
+                // value. Resume from the visible pose instead of snapping to
+                // stale spring state on the first automatic tick.
+                turnModel.snap(turn: viewTurn, pitch: viewPitch)
+                updateTurnTimer()
+            }
         }
     }
     /// Chooses the Quality presentation without rebuilding the archive.
@@ -48,13 +72,21 @@ public final class QualityCharacterEngine {
         didSet { front.energy = energy; side.energy = energy }
     }
     public var externalGazeTarget: SIMD2<Float>? {
-        didSet { front.externalGazeTarget = externalGazeTarget; side.externalGazeTarget = externalGazeTarget }
+        get { storedExternalGazeTarget }
+        set {
+            storedExternalGazeTarget = Self.sanitizedGazeTarget(newValue)
+            front.externalGazeTarget = storedExternalGazeTarget
+            side.externalGazeTarget = storedExternalGazeTarget
+        }
     }
     public var onTap: (() -> Void)? {
         didSet { wireTapHandlers() }
     }
 
     private let containers = NSHashTable<QualityAvatarContainerView>.weakObjects()
+    private var storedViewTurn: Float = 0
+    private var storedViewPitch: Float = 0
+    private var storedExternalGazeTarget: SIMD2<Float>?
     private var turnModel = QualityTurnModel()
     /// `nonisolated(unsafe)`: only written on MainActor; read once in deinit
     /// after all MainActor work has ceased, so the access cannot race.
@@ -70,6 +102,7 @@ public final class QualityCharacterEngine {
         self.side = CharacterEngine(avatar: try archive.side.makeAvatar(), configuration: configuration)
         self.hybrid3DEnabled = archive.preferredPresentationMode == .threeD
         wireTapHandlers()
+        updateViews()
         updateTurnTimer()
     }
 
@@ -123,6 +156,20 @@ public final class QualityCharacterEngine {
         side.onTap = { [weak self] in self?.onTap?() }
     }
 
+    private func synchronizeManualTurnModel() {
+        guard !automaticTurn else { return }
+        turnModel.snap(turn: viewTurn, pitch: viewPitch)
+    }
+
+    private static func normalized(_ value: Float) -> Float {
+        value.isFinite ? min(max(value, -1), 1) : 0
+    }
+
+    private static func sanitizedGazeTarget(_ target: SIMD2<Float>?) -> SIMD2<Float>? {
+        guard let target, target.x.isFinite, target.y.isFinite else { return nil }
+        return simd_clamp(target, SIMD2(-1, -1), SIMD2(1, 1))
+    }
+
     // MARK: - Automatic turning
 
     private func updateTurnTimer() {
@@ -150,21 +197,47 @@ public final class QualityCharacterEngine {
             sideDirection: archive.sideDirection,
             deltaTime: Float(Self.turnTickInterval)
         )
+        let pitch = turnModel.stepPitch(
+            gazeY: gaze?.y,
+            deltaTime: Float(Self.turnTickInterval)
+        )
         if abs(turn - viewTurn) > 0.0005 {
             viewTurn = turn
+        }
+        if abs(pitch - viewPitch) > 0.0005 {
+            viewPitch = pitch
         }
     }
 
     private func updateViews() {
-        // The depth rig owns -20...20 degrees. Beyond 0.35 progress it stays
-        // at the limit while the supported profile image fades in.
+        // The depth rig owns the shared supported yaw range. Beyond 0.35
+        // progress it stays at the limit while the supported profile image
+        // fades in. Archive-build underpaint uses this same limit.
         if hybrid3DEnabled {
-            front.viewAngleXOverride = min(max(viewTurn / 0.35, -1), 1) * 20
+            front.viewAngleXOverride = min(max(viewTurn / 0.35, -1), 1)
+                * SupportedHeadPose.maximumYawDegrees
+            // Only the frontal archive has reconstructed depth. Attenuating
+            // pitch as the profile fades in keeps its static neck registration
+            // intact instead of feeding the same angle into a mismatched v1
+            // translate/perspective warp.
+            let pitchAvailability = 1 - sideBlend
+            // Six degrees remains readable because the whole bounded face
+            // plate now participates in pitch. Larger angles expose crown and
+            // chin surfaces that neither input image contains and reintroduce
+            // a compressed-cardboard appearance.
+            front.viewAngleYOverride = viewPitch
+                * SupportedHeadPose.maximumPitchDegrees
+                * pitchAvailability
+            // Suppress the profile engine's own gaze pitch while keeping its
+            // idle and transient (e.g. sneeze) contributions.
+            side.viewAngleYOverride = 0
         } else {
             // v2 uses real rotate3D, so classic 2D mode holds it frontal.
             // Legacy v1 archives retain their motion-generated angleX and
             // perspectiveShift exactly as they behaved before 3D existed.
             front.viewAngleXOverride = front.avatar.rig.formatVersion >= 2 ? 0 : nil
+            front.viewAngleYOverride = nil
+            side.viewAngleYOverride = nil
         }
         let blend = sideBlend
         for container in containers.allObjects {

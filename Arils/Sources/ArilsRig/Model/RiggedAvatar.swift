@@ -57,7 +57,17 @@ public struct AvatarArchive: Codable, Sendable {
             }
             textures[partID] = image
         }
-        return RiggedAvatar(rig: rig, textures: textures)
+        var repairedRig = rig
+        // A briefly used automatic-rig revision duplicated a rectangular
+        // `neckForeground` strip above the moving head. It could contain hair
+        // and shoulder pixels and expose hard bands during a turn. Strip that
+        // obsolete generated part while loading so locally saved previews from
+        // that revision recover without requiring the source image again.
+        if repairedRig.parts.contains(where: { $0.id == "neckForeground" }) {
+            repairedRig.parts.removeAll { $0.id == "neckForeground" }
+            textures.removeValue(forKey: "neckForeground")
+        }
+        return RiggedAvatar(rig: repairedRig, textures: textures)
     }
 
     /// Serializes to a single binary blob suitable for writing to disk.

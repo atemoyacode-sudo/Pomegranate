@@ -4,21 +4,89 @@ import simd
 import ArilsCore
 
 /// Stage-A 3D evaluator. Existing 2D deformation remains authoritative, then
-/// v2-only rigid 3D rotations are composed through the parent chain. Keeping
-/// the legacy evaluator intact is what preserves old archive appearance.
+/// v2-only 3D rotations are composed through the parent chain, fading to zero
+/// toward the rotation's pivot row so the neck seam against the non-rotating
+/// body stays closed at any angle. Keeping the legacy evaluator intact is what
+/// preserves old archive appearance.
 public struct DeformationEvaluator3D: Sendable {
     private let rig: AvatarRig
     private let legacy: DeformationEvaluator
     private let defaults: [ParameterID: Float]
     private let partsByID: [String: AvatarPart]
+    private let pitchReferenceDepthByHeadID: [String: Float]
+    private let pitchTaperFractionByHeadID: [String: Float]
+    private let pitchBoundaryProfileByHeadID: [String: HeadPitchBoundaryProfile]
 
     public init(rig: AvatarRig) {
         self.rig = rig
         self.legacy = DeformationEvaluator(rig: rig)
         self.defaults = Dictionary(rig.parameters.map { ($0.id, $0.defaultValue) }, uniquingKeysWith: { first, _ in first })
         self.partsByID = Dictionary(rig.parts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+
+        var pitchDepths: [String: Float] = [:]
+        var pitchTapers: [String: Float] = [:]
+        var pitchBoundaryProfiles: [String: HeadPitchBoundaryProfile] = [:]
+        for head in rig.parts where head.kind == .head {
+            pitchBoundaryProfiles[head.id] = HeadPitchBoundaryProfile(head: head, parts: rig.parts)
+            let headWidth = Float(head.rect.width)
+            let validDepths = head.mesh.depths
+                .filter { $0.isFinite && $0 > 0 }
+                .sorted()
+            if headWidth.isFinite, headWidth > 0, !validDepths.isEmpty {
+                let median = validDepths[validDepths.count / 2]
+                pitchDepths[head.id] = min(headWidth * 0.35, max(headWidth * 0.18, median))
+            }
+
+            let headHeight = Float(head.rect.height)
+            let pitchPivot = head.deformations.compactMap { operation -> SIMD3<Float>? in
+                guard case let .rotate3D(_, axis: .x, pivot, _) = operation else { return nil }
+                return pivot
+            }.first
+            if headHeight.isFinite, headHeight > 0,
+               let pitchPivot,
+               let mouth = rig.parts.first(where: { $0.kind == .mouth && $0.parentID == head.id }) {
+                let pivotRestY = Float(head.rect.minY) + pitchPivot.y * headHeight
+                let taperStartY = Float(mouth.rect.maxY) + headHeight * 0.04
+                let fraction = (pivotRestY - taperStartY) / headHeight
+                if fraction.isFinite {
+                    pitchTapers[head.id] = min(0.24, max(0.08, fraction))
+                }
+            }
+        }
+        self.pitchReferenceDepthByHeadID = pitchDepths
+        self.pitchTaperFractionByHeadID = pitchTapers
+        self.pitchBoundaryProfileByHeadID = pitchBoundaryProfiles
     }
 
+    /// Fraction of the rotating part's height over which a `rotate3D` fades
+    /// in above its pivot row. The row itself does not move at all, so the
+    /// head/body seam at the neck stays closed; content one band above turns
+    /// with the full angle.
+    ///
+    /// The band deliberately spans the whole lower half. A short band packs
+    /// the entire parallax displacement gradient into the visible neck, which
+    /// reads as the neck rubber-stretching during a turn. Spread over half
+    /// the head, the chin stays nearly rigid (~15% weight), the mouth moves
+    /// at ~60%, and full parallax is reached at eye level — the same
+    /// bottom-fading grade the v1 `perspectiveShift` bulge used.
+    private static let yawPivotRowTaperFraction: Float = 0.5
+
+    /// Fallback for hand-authored rigs without a mouth child. Production rigs
+    /// derive this band from the actual mouth-to-neck distance so the eyes,
+    /// nose, and mouth receive one coherent pitch angle on different face
+    /// proportions.
+    private static let pitchPivotRowTaperFraction: Float = 0.22
+
+    /// Global strength of the displacement a `rotate3D` produces (a lerp from
+    /// the rest position toward the fully rotated one).
+    ///
+    /// The silhouette-inflated depth is a balloon: the whole face plate sits
+    /// at a nearly constant, skull-half-thickness Z, so a raw rotation
+    /// translates the entire face by ~40% of the head width at 20°. Against a
+    /// silhouette that cannot move, every pixel of that shows up as stretch.
+    /// Real 2.5D looks believable when interior parallax stays subtle —
+    /// half strength lands near the proven v1 `perspectiveShift` magnitude
+    /// while keeping depth ordering and the perspective cue.
     public func evaluate(parameters: [ParameterID: Float]) -> [String: [SIMD3<Float>]] {
         let planar = legacy.evaluate(parameters: parameters)
         var result: [String: [SIMD3<Float>]] = [:]
@@ -35,8 +103,47 @@ public struct DeformationEvaluator3D: Sendable {
                         normalizedPivot: pivot,
                         planar: planar
                     )
-                    let rotation = Self.rotation(axis: axis, radians: deviation * degreesPerUnit * .pi / 180)
-                    vertices = vertices.map { localPivot + rotation * ($0 - localPivot) }
+                    let radians = deviation * degreesPerUnit * .pi / 180
+                    // Weights come from rest-space heights so the head mesh
+                    // and its riding children (eyes, mouth) sample the same
+                    // ramp and stay registered with each other.
+                    let pivotRestY = Float(owner.rect.minY) + pivot.y * Float(owner.rect.height)
+                    let taperFraction = switch axis {
+                    case .x: pitchTaperFractionByHeadID[owner.id] ?? Self.pitchPivotRowTaperFraction
+                    case .y, .z: Self.yawPivotRowTaperFraction
+                    }
+                    let band = taperFraction * Float(max(1, owner.rect.height))
+                    vertices = vertices.indices.map { index in
+                        let vertex = vertices[index]
+                        var weight = Interpolation.smoothstep(
+                            0, band, pivotRestY - part.mesh.vertices[index].y
+                        )
+                        if axis == .x,
+                           owner.kind == .head,
+                           let profile = pitchBoundaryProfileByHeadID[owner.id] {
+                            weight *= profile.outerBoundaryWeight(at: part.mesh.vertices[index])
+                        }
+                        guard weight > 0 else { return vertex }
+                        let rotation = Self.rotation(axis: axis, radians: radians * weight)
+                        // A side silhouette includes hair and clothing width,
+                        // not just skull depth. During pitch, rotating each
+                        // vertex's raw Z makes face-center pixels travel much
+                        // farther than the zero-depth crown outline and reads
+                        // as vertical compression. Use one bounded facial
+                        // plate depth for the pitch displacement, while
+                        // preserving the vertex's original Z and all raw-depth
+                        // behavior for yaw.
+                        let rotationVertex: SIMD3<Float>
+                        if axis == .x,
+                           owner.kind == .head,
+                           let pitchDepth = pitchReferenceDepthByHeadID[owner.id] {
+                            rotationVertex = SIMD3(vertex.x, vertex.y, pitchDepth)
+                        } else {
+                            rotationVertex = vertex
+                        }
+                        let rotated = localPivot + rotation * (rotationVertex - localPivot)
+                        return vertex + (rotated - rotationVertex) * SupportedHeadPose.rotationParallaxStrength
+                    }
                 }
             }
             result[part.id] = vertices
@@ -63,7 +170,13 @@ public struct DeformationEvaluator3D: Sendable {
         guard index < evaluated.count, index < owner.mesh.depths.count else {
             return SIMD3(restPoint.x, restPoint.y, normalizedPivot.z)
         }
-        return SIMD3(evaluated[index].x, evaluated[index].y, owner.mesh.depths[index] + normalizedPivot.z)
+        // X/Y follow the owner's already-evaluated planar motion so the neck
+        // axis rides with the body. Z is different: mesh depths describe the
+        // visible front surface, while rotate3D pivots are authored relative
+        // to the character's central Z=0 plane. Adding the nearest surface
+        // depth here moves the rotation axis in front of the volume and turns
+        // yaw/pitch into a large translation of the whole head silhouette.
+        return SIMD3(evaluated[index].x, evaluated[index].y, normalizedPivot.z)
     }
 
     private func ancestry(of part: AvatarPart) -> [AvatarPart] {
