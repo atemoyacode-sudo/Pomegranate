@@ -39,6 +39,16 @@ public final class AvatarMetalView: MTKView {
     /// A click that never turned into a drag (host apps use this for
     /// tap-to-interact, since this view consumes mouse events).
     public var onTap: (() -> Void)?
+    /// Quality containers disable a fully transparent view so a hidden
+    /// front/profile renderer does not keep submitting 60 FPS Metal work.
+    /// Window occlusion and this explicit gate are combined; neither can
+    /// accidentally resume the other one's paused view.
+    public var isRenderingEnabled = true {
+        didSet { refreshPausedState() }
+    }
+    /// Monotonic render-submission counter used by diagnostics and demos.
+    /// It deliberately avoids callbacks in the hot path.
+    public private(set) var renderedFrameCount: UInt64 = 0
 
     private var renderer: MetalAvatarRenderer?
     private let imageSize: SIMD2<Float>
@@ -95,6 +105,7 @@ public final class AvatarMetalView: MTKView {
             drawable: drawable,
             drawableSize: drawableSize
         )
+        renderedFrameCount &+= 1
     }
 
     // MARK: - Power: pause rendering while the window is invisible
@@ -105,16 +116,31 @@ public final class AvatarMetalView: MTKView {
             NotificationCenter.default.removeObserver(observer)
             occlusionObserver = nil
         }
-        guard let window else { return }
+        guard let window else {
+            refreshPausedState()
+            return
+        }
         occlusionObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.didChangeOcclusionStateNotification,
             object: window,
             queue: .main
         ) { [weak self] notification in
-            guard let self, let window = notification.object as? NSWindow else { return }
+            guard let self, notification.object is NSWindow else { return }
             MainActor.assumeIsolated {
-                self.isPaused = !window.occlusionState.contains(.visible)
+                self.refreshPausedState()
             }
+        }
+        refreshPausedState()
+    }
+
+    private func refreshPausedState() {
+        guard isRenderingEnabled else {
+            isPaused = true
+            return
+        }
+        guard let window else {
+            isPaused = true
+            return
         }
         isPaused = !window.occlusionState.contains(.visible)
     }

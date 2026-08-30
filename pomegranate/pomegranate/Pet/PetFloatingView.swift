@@ -3,6 +3,7 @@ import SwiftUI
 
 struct PetFloatingView: View {
     let asset: SavedPetCharacter
+    let trilobite: TrilobiteEngine?
     let onClose: () -> Void
     let onReaderModeChange: (Bool) -> Void
     let evasionPresentation: PetEvasionPresentation
@@ -18,11 +19,13 @@ struct PetFloatingView: View {
 
     init(
         asset: SavedPetCharacter,
+        trilobite: TrilobiteEngine? = nil,
         onClose: @escaping () -> Void,
         onReaderModeChange: @escaping (Bool) -> Void,
         evasionPresentation: PetEvasionPresentation
     ) {
         self.asset = asset
+        self.trilobite = trilobite
         self.onClose = onClose
         self.onReaderModeChange = onReaderModeChange
         self.evasionPresentation = evasionPresentation
@@ -94,6 +97,8 @@ struct PetFloatingView: View {
                         QualityArilsPetView(
                             archiveData: qualityArchiveData,
                             voice: voice,
+                            trilobite: trilobite,
+                            isWindowVisible: isWindowVisible,
                             onTap: {
                                 NSApp.activate(ignoringOtherApps: true)
                                 voice.toggle()
@@ -106,6 +111,8 @@ struct PetFloatingView: View {
                         ArilsPetView(
                             archiveData: arilsArchiveData,
                             voice: voice,
+                            trilobite: trilobite,
+                            isWindowVisible: isWindowVisible,
                             onTap: {
                                 NSApp.activate(ignoringOtherApps: true)
                                 voice.toggle()
@@ -482,7 +489,12 @@ struct PetFloatingView: View {
             speechEnergy: voice.isSpeaking ? voice.speechPlaybackEnergy : nil,
             evasionCue: evasionPresentation.motionCue(at: date)
         )
-        return connection.parameters(from: voice.core.snapshot, trilobite: .inactive, context: context, at: date)
+        return connection.parameters(
+            from: voice.core.snapshot,
+            trilobite: trilobite?.snapshot ?? .inactive,
+            context: context,
+            at: date
+        )
     }
 
     private var characterScale: CGFloat {

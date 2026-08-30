@@ -162,6 +162,7 @@ final class CodexAppServerSession {
         serverURL: String,
         workspacePath: String,
         personalityInstruction: String,
+        localImagePath: String? = nil,
         onDelta: @escaping (String) -> Void,
         onStatus: @escaping (String) -> Void,
         onApproval: @escaping (CodexApprovalRequest?) -> Void
@@ -184,17 +185,24 @@ final class CodexAppServerSession {
                 turnContinuation = continuation
                 Task { @MainActor in
                     do {
+                        var input: [CodexJSONValue] = [
+                            .object([
+                                "type": .string("text"),
+                                "text": .string(prompt),
+                                "text_elements": .array([])
+                            ])
+                        ]
+                        if let localImagePath, !localImagePath.isEmpty {
+                            input.append(.object([
+                                "type": .string("localImage"),
+                                "path": .string(localImagePath)
+                            ]))
+                        }
                         let result = try await request(
                             method: "turn/start",
                             params: [
                                 "threadId": .string(activeThreadID),
-                                "input": .array([
-                                    .object([
-                                        "type": .string("text"),
-                                        "text": .string(prompt),
-                                        "text_elements": .array([])
-                                    ])
-                                ])
+                                "input": .array(input)
                             ]
                         )
                         activeTurnID = result["turn"]?.objectValue?["id"]?.stringValue

@@ -29,6 +29,24 @@ public enum Rotation3DAxis: String, Codable, Sendable {
     case z
 }
 
+/// One point in a two-parameter warp grid. Offsets correspond one-to-one with
+/// the owning part's mesh vertices and are expressed in source-image pixels.
+public struct WarpKeyformKey: Codable, Equatable, Sendable {
+    public var parameterXValue: Float
+    public var parameterYValue: Float
+    public var vertexOffsets: [SIMD2<Float>]
+
+    public init(
+        parameterXValue: Float,
+        parameterYValue: Float,
+        vertexOffsets: [SIMD2<Float>]
+    ) {
+        self.parameterXValue = parameterXValue
+        self.parameterYValue = parameterYValue
+        self.vertexOffsets = vertexOffsets
+    }
+}
+
 /// One data-driven deformation rule: how a parameter moves this part's vertices.
 ///
 /// Ops are *data*, not code — a rig document fully describes its own behavior,
@@ -91,12 +109,20 @@ public enum DeformationOp: Codable, Equatable, Sendable {
         gain: Float
     )
 
+    /// Live2D-style non-linear corrective geometry on a sparse two-dimensional
+    /// parameter grid. Existing procedural operations may coexist with it.
+    case warpKeyform(
+        parameterX: ParameterID,
+        parameterY: ParameterID,
+        keys: [WarpKeyformKey]
+    )
+
     /// Whether the op contributes to the affine transform children inherit.
     public var isAffine: Bool {
         switch self {
         case .translate, .rotate, .rotate3D, .scale:
             true
-        case .perspectiveShift, .regionSway:
+        case .perspectiveShift, .regionSway, .warpKeyform:
             false
         }
     }

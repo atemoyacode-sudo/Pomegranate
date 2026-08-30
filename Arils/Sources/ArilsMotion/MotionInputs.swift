@@ -28,6 +28,42 @@ public struct PettingInput: Sendable, Equatable {
     }
 }
 
+/// One camera face-landmark sample supplied by the host.
+///
+/// Angles are degrees in the character coordinate system: yaw is positive
+/// toward the viewer's right, pitch is positive up, and roll is positive
+/// clockwise. Aspect ratios are landmark bounding-height / bounding-width;
+/// keeping the raw ratios here lets hosts use Vision or another local tracker
+/// without making ArilsMotion depend on either framework.
+public struct FaceTrackingInput: Sendable, Equatable {
+    public var yawDegrees: Float
+    public var pitchDegrees: Float
+    public var rollDegrees: Float
+    public var leftEyeAspectRatio: Float
+    public var rightEyeAspectRatio: Float
+    public var mouthAspectRatio: Float
+    /// Tracker confidence in 0...1.
+    public var confidence: Float
+
+    public init(
+        yawDegrees: Float,
+        pitchDegrees: Float,
+        rollDegrees: Float,
+        leftEyeAspectRatio: Float,
+        rightEyeAspectRatio: Float,
+        mouthAspectRatio: Float,
+        confidence: Float = 1
+    ) {
+        self.yawDegrees = yawDegrees
+        self.pitchDegrees = pitchDegrees
+        self.rollDegrees = rollDegrees
+        self.leftEyeAspectRatio = leftEyeAspectRatio
+        self.rightEyeAspectRatio = rightEyeAspectRatio
+        self.mouthAspectRatio = mouthAspectRatio
+        self.confidence = confidence
+    }
+}
+
 /// Everything the outside world tells the motion system, sampled per frame.
 ///
 /// The engine never reaches out to AppKit, audio, or the host app — hosts fill
@@ -49,6 +85,11 @@ public struct MotionInputs: Sendable, Equatable {
     /// only the gaze layer's head-pitch contribution; idle drift and transient
     /// motions such as a sneeze remain additive.
     public var headPitch: Float?
+    /// Optional host-supplied face pose and landmark ratios.
+    public var faceTracking: FaceTrackingInput?
+    /// Strength of the face-tracking bias. Zero disables it without dropping
+    /// the latest sample; one applies the full conservative bias.
+    public var faceTrackingBlend: Float
 
     public init(
         pointer: SIMD2<Float>? = nil,
@@ -56,7 +97,9 @@ public struct MotionInputs: Sendable, Equatable {
         lipSync: LipSyncFrame? = nil,
         petting: PettingInput? = nil,
         energy: Float = 0.5,
-        headPitch: Float? = nil
+        headPitch: Float? = nil,
+        faceTracking: FaceTrackingInput? = nil,
+        faceTrackingBlend: Float = 0
     ) {
         self.pointer = pointer
         self.isSpeaking = isSpeaking
@@ -64,5 +107,7 @@ public struct MotionInputs: Sendable, Equatable {
         self.petting = petting
         self.energy = energy
         self.headPitch = headPitch
+        self.faceTracking = faceTracking
+        self.faceTrackingBlend = faceTrackingBlend
     }
 }

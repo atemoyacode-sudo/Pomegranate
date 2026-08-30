@@ -10,6 +10,7 @@ let package = Package(
         // Single umbrella product so the host app (Pomegranate) only ever links one library.
         .library(name: "Arils", targets: ["Arils"]),
         .executable(name: "arils-demo", targets: ["ArilsDemo"]),
+        .executable(name: "arils-corpus", targets: ["ArilsCorpus"]),
     ],
     targets: [
         // Pure math, geometry, and the parameter model. No Apple framework dependencies
@@ -36,6 +37,13 @@ let package = Package(
 
         // Standalone demo app: `swift run arils-demo`.
         .executableTarget(name: "ArilsDemo", dependencies: ["Arils"]),
+        // External-image evaluation harness. Corpus images stay outside Git;
+        // only manifests and baseline CSVs belong in the repository.
+        .executableTarget(
+            name: "ArilsCorpus",
+            dependencies: ["ArilsRig"],
+            path: "Tools/ArilsCorpus"
+        ),
 
         .testTarget(name: "ArilsCoreTests", dependencies: ["ArilsCore"]),
         .testTarget(name: "ArilsRigTests", dependencies: ["ArilsRig"]),

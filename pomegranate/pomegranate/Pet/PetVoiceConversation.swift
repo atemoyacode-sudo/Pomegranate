@@ -36,13 +36,14 @@ final class PetVoiceConversation {
     private(set) var errorMessage: String?
     private(set) var generationStatus = ""
     private(set) var activeBrain: PomeBrain = .onDevice
-    private(set) var pendingApproval: CodexApprovalRequest?
+    private(set) var pendingApproval: PomeAgentApprovalRequest?
 
     let core = HesitateCore()
 
     private let speechInput = SpeechInputEngine()
     private let ollama = OllamaSession()
     private let codex = CodexAppServerSession()
+    private let claudeCode = ClaudeCodeBridgeSession()
     private let speechOutput: PetSpeechOutput
     private let officialCharacterID: String?
     private var responseSpeech = OllamaSpeechMetadata.fallback
@@ -203,6 +204,7 @@ final class PetVoiceConversation {
         interactionTask?.cancel()
         interactionTask = nil
         codex.disconnect()
+        claudeCode.disconnect()
         speechInput.cancel()
         speechOutput.stop()
         core.request(.idle)
@@ -218,7 +220,12 @@ final class PetVoiceConversation {
         guard let pendingApproval else { return }
         Task {
             do {
-                try await codex.resolveApproval(pendingApproval, approved: approved)
+                switch pendingApproval {
+                case .codex(let request):
+                    try await codex.resolveApproval(request, approved: approved)
+                case .claudeCode(let request):
+                    try await claudeCode.resolveApproval(request, approved: approved)
+                }
             } catch {
                 fail(error.localizedDescription)
             }
@@ -332,7 +339,9 @@ final class PetVoiceConversation {
             await submitPromptToOllama(prompt, personality: personality, submitStartedAt: submitStartedAt)
         case .codex:
             await submitPromptToCodex(prompt, preferences: preferences, personality: personality, submitStartedAt: submitStartedAt)
-        case .claudeCode, .antigravity:
+        case .claudeCode:
+            await submitPromptToClaudeCode(prompt, preferences: preferences, personality: personality, submitStartedAt: submitStartedAt)
+        case .antigravity:
             fail(PomeAgentError.providerNotAvailable(activeBrain.label).localizedDescription)
         }
     }
@@ -357,7 +366,7 @@ final class PetVoiceConversation {
                     self?.generationStatus = status
                 },
                 onApproval: { [weak self] approval in
-                    self?.pendingApproval = approval
+                    self?.pendingApproval = approval.map(PomeAgentApprovalRequest.codex)
                 }
             )
             responseSpeech = .fallback
@@ -373,6 +382,49 @@ final class PetVoiceConversation {
         let trimmedReply = reply.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedReply.isEmpty else {
             fail("\(activeBrain.label) returned an empty reply.")
+            return
+        }
+
+        latency.record(.llmComplete)
+        speakFullReply(trimmedReply, submitStartedAt: submitStartedAt)
+    }
+
+    private func submitPromptToClaudeCode(
+        _ prompt: String,
+        preferences: PomeAgentPreferences,
+        personality: String,
+        submitStartedAt: Date
+    ) async {
+        let reply: String
+        do {
+            reply = try await claudeCode.send(
+                prompt: prompt,
+                bridgeURL: preferences.claudeCodeBridgeURL,
+                workspacePath: preferences.workspacePath,
+                personalityInstruction: personality,
+                onDelta: { [weak self] text in
+                    self?.responseText = text
+                },
+                onStatus: { [weak self] status in
+                    self?.generationStatus = status
+                },
+                onApproval: { [weak self] approval in
+                    self?.pendingApproval = approval.map(PomeAgentApprovalRequest.claudeCode)
+                }
+            )
+            responseSpeech = .fallback
+            core.request(.idle)
+        } catch is CancellationError {
+            return
+        } catch {
+            fail(error.localizedDescription)
+            return
+        }
+
+        guard !Task.isCancelled else { return }
+        let trimmedReply = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedReply.isEmpty else {
+            fail("Claude Code returned an empty reply.")
             return
         }
 
@@ -550,18 +602,18 @@ final class PetVoiceConversation {
 
     private func connectOllamaIfNeeded() async throws {
         if ollama.connectionState != .connected || ollama.selectedModel == nil {
-            generationStatus = "Connecting to Ollama..."
+            generationStatus = "Connecting to local AI..."
             let connectStartedAt = Date()
             await ollama.connect()
             Self.logger.info(
-                "Ollama connect finished in \(Date().timeIntervalSince(connectStartedAt), format: .fixed(precision: 2))s"
+                "Local AI connect finished in \(Date().timeIntervalSince(connectStartedAt), format: .fixed(precision: 2))s; provider=\(self.ollama.activeProvider?.label ?? "none", privacy: .public)"
             )
         }
         try Task.checkCancellation()
 
         guard ollama.selectedModel != nil else {
             throw PomeAgentError.providerFailure(
-                ollama.errorMessage ?? "Start Ollama and install a model first."
+                ollama.errorMessage ?? "Start LM Studio or Ollama and install a conversational model first."
             )
         }
     }
@@ -578,7 +630,7 @@ final class PetVoiceConversation {
         )
         try Task.checkCancellation()
         Self.logger.info(
-            "Ollama chat finished in \(Date().timeIntervalSince(startedAt), format: .fixed(precision: 2))s"
+            "Local AI chat finished in \(Date().timeIntervalSince(startedAt), format: .fixed(precision: 2))s; provider=\(self.ollama.activeProvider?.label ?? "none", privacy: .public)"
         )
 
         if let ollamaError = ollama.errorMessage {
@@ -611,7 +663,7 @@ private enum PomeAgentError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .providerNotAvailable(let provider):
-            "\(provider) support is prepared but not connected yet. Choose On-device or Codex."
+            "\(provider) support is prepared but not connected yet. Choose On-device, Codex, or Claude Code."
         case .providerFailure(let message):
             message
         }

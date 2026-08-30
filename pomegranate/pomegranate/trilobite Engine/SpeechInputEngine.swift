@@ -796,21 +796,10 @@ final class SpeechInputEngine {
             return 0
         }
 
-        var sum = 0.0
-        var sampleCount = 0
-        for channelIndex in 0..<Int(buffer.format.channelCount) {
-            let channel = channels[channelIndex]
-            for frameIndex in 0..<frameCount {
-                let sample = Double(channel[frameIndex])
-                sum += sample * sample
-            }
-            sampleCount += frameCount
+        let channelSamples = (0..<Int(buffer.format.channelCount)).lazy.map {
+            UnsafeBufferPointer(start: channels[$0], count: frameCount)
         }
-
-        guard sampleCount > 0 else {
-            return 0
-        }
-        return min(1, sqrt(sum / Double(sampleCount)) * 5)
+        return SpeechAudioMeter.level(from: channelSamples.joined())
     }
 
     private static func microphoneAuthorization(

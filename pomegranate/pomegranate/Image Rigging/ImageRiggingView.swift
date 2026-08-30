@@ -26,6 +26,12 @@ struct ImageRiggingView: View {
     @State private var isArilsPreviewOn = false
     @State private var isArilsRigging = false
     @State private var isQualityAutoTurnOn = true
+    /// Decoded source + analysis/full-resolution masks reused across candidate
+    /// selection, face review, and Build for the current front image.
+    @State private var arilsPreparedInput: PreparedRiggingInput?
+    /// Changes whenever the front image changes. Async rigging work captures
+    /// this value so an older image can never publish into the new flow.
+    @State private var arilsImageGeneration = UUID()
     @State private var arilsCandidates: [RiggingSubjectCandidate] = []
     @State private var isArilsCandidateSelectionPresented = false
     @State private var isFaceAlignmentPresented = false
@@ -41,12 +47,20 @@ struct ImageRiggingView: View {
     @State private var qualityAssessment: QualityPairAssessment?
     @State private var qualitySideFileName = "side reference"
     @State private var qualitySideImage: NSImage?
+    /// Prepared token for the current Quality side reference.
+    @State private var qualitySidePreparedInput: PreparedRiggingInput?
+    /// Changes whenever the Quality side reference changes (or is cleared by
+    /// a new front image).
+    @State private var qualitySideImageGeneration = UUID()
     @State private var qualitySideDirection: QualitySideDirection = .right
     /// The candidate (if any) the user picked to separate the character out
     /// of a multi-subject side reference image.
     @State private var qualitySideCandidate: RiggingSubjectCandidate?
     @State private var qualitySideCandidates: [RiggingSubjectCandidate] = []
     @State private var isQualitySideCandidateSelectionPresented = false
+    @State private var qualitySideFaceLayoutProposal: FaceLayoutProposal?
+    @State private var qualitySideFaceLayout: FaceLayout?
+    @State private var isQualitySideFaceAlignmentPresented = false
     /// Candidates found in the multi-subject front image when Quality is
     /// started directly (no Standard build picked one yet). Selection lands
     /// in `arilsSelectedCandidate`, shared with the Standard flow because
@@ -119,12 +133,31 @@ struct ImageRiggingView: View {
                 continueQualityAssessmentAfterSideCandidateSelection()
             }
         }
+        .sheet(isPresented: $isQualitySideFaceAlignmentPresented) {
+            if let sideImage = qualitySideImage,
+               let proposal = qualitySideFaceLayoutProposal {
+                ArilsFaceAlignmentSheet(
+                    image: sideImage,
+                    proposal: proposal,
+                    initialLayout: qualitySideFaceLayout,
+                    build: { correctedLayout in
+                        isQualitySideFaceAlignmentPresented = false
+                        qualitySideFaceLayout = correctedLayout
+                        buildQualityPreview()
+                    },
+                    cancel: {
+                        isQualitySideFaceAlignmentPresented = false
+                        statusText = "Quality side alignment was cancelled."
+                    }
+                )
+            }
+        }
         .sheet(isPresented: $isQualityAssessmentPresented) {
             QualityPairAssessmentSheet(
                 assessment: qualityAssessment,
                 sideFileName: qualitySideFileName,
                 sideDirection: $qualitySideDirection,
-                useQuality: buildQualityPreview
+                useQuality: beginQualitySideAlignment
             ) {
                 isQualityAssessmentPresented = false
             }
@@ -292,6 +325,14 @@ struct ImageRiggingView: View {
                 }
                 .disabled(image == nil || faceLayoutProposal == nil || isArilsRigging)
                 .help("Review and correct the head, eye, and mouth positions")
+
+                Button {
+                    beginQualitySideAlignment()
+                } label: {
+                    Label("Adjust Side", systemImage: "person.crop.rectangle.badge.plus")
+                }
+                .disabled(qualitySideImage == nil || isArilsRigging)
+                .help("Review the head, eye, mouth, and neck markers in the Quality side reference")
 
                 Button {
                     isQualitySideImporterPresented = true
@@ -559,6 +600,8 @@ struct ImageRiggingView: View {
     }
 
     private func importImageData(_ importedImage: NSImage, imageName: String?) {
+        arilsImageGeneration = UUID()
+        qualitySideImageGeneration = UUID()
         image = importedImage
         document = RigDocument.starter(imageName: imageName, imageSize: importedImage.size)
         selectedPartID = document?.parts.first(where: { $0.kind == .head })?.id
@@ -568,6 +611,8 @@ struct ImageRiggingView: View {
         qualityEngine = nil
         arilsPreviewMode = .standard
         isArilsPreviewOn = false
+        isArilsRigging = false
+        arilsPreparedInput = nil
         arilsCandidates = []
         arilsSelectedCandidate = nil
         arilsFaceLayout = nil
@@ -575,9 +620,16 @@ struct ImageRiggingView: View {
         pendingArilsCandidate = nil
         qualityAssessment = nil
         qualitySideImage = nil
+        qualitySidePreparedInput = nil
         qualitySideCandidate = nil
         qualitySideCandidates = []
         qualityFrontCandidates = []
+        isArilsCandidateSelectionPresented = false
+        isFaceAlignmentPresented = false
+        isQualityAssessmentPresented = false
+        isQualityFrontCandidateSelectionPresented = false
+        isQualitySideCandidateSelectionPresented = false
+        isQualitySideFaceAlignmentPresented = false
         isQualityAutoTurnOn = true
         statusText = "Starter rig created."
     }
@@ -598,11 +650,19 @@ struct ImageRiggingView: View {
             statusText = "Import an image before building an Arils rig."
             return
         }
+        let frontGeneration = arilsImageGeneration
         isArilsRigging = true
         statusText = "Looking for separate characters…"
         Task { @MainActor in
             do {
-                let candidates = try await AutoRigPipeline().subjectCandidates(from: cgImage)
+                let pipeline = AutoRigPipeline()
+                let prepared = try await preparedFrontInput(
+                    for: cgImage,
+                    generation: frontGeneration,
+                    using: pipeline
+                )
+                guard frontGeneration == arilsImageGeneration else { return }
+                let candidates = pipeline.subjectCandidates(from: prepared)
                 if candidates.count > 1 {
                     arilsCandidates = candidates
                     statusText = "Choose the character to animate."
@@ -613,6 +673,7 @@ struct ImageRiggingView: View {
                     buildArilsPreview()
                 }
             } catch {
+                guard frontGeneration == arilsImageGeneration else { return }
                 isArilsRigging = false
                 statusText = "Arils rigging failed: \(error)"
             }
@@ -625,6 +686,7 @@ struct ImageRiggingView: View {
             statusText = "Import an image before building an Arils rig."
             return
         }
+        let frontGeneration = arilsImageGeneration
         // Remembered so a later Quality build separates the same character
         // out of this (possibly multi-subject) front image.
         arilsSelectedCandidate = candidate
@@ -632,18 +694,31 @@ struct ImageRiggingView: View {
         isArilsRigging = true
         statusText = candidate == nil ? "Finding the face for review…" : "Finding the selected character's face…"
         Task { @MainActor in
-            defer { isArilsRigging = false }
+            defer {
+                if frontGeneration == arilsImageGeneration {
+                    isArilsRigging = false
+                }
+            }
             do {
                 let pipeline = AutoRigPipeline()
-                faceLayoutProposal = try await pipeline.faceLayoutProposal(
-                    from: cgImage,
+                let prepared = try await preparedFrontInput(
+                    for: cgImage,
+                    generation: frontGeneration,
+                    using: pipeline
+                )
+                guard frontGeneration == arilsImageGeneration else { return }
+                let proposal = try await pipeline.faceLayoutProposal(
+                    from: prepared,
                     selecting: candidate
                 )
+                guard frontGeneration == arilsImageGeneration else { return }
+                faceLayoutProposal = proposal
                 isFaceAlignmentPresented = true
-                statusText = faceLayoutProposal?.review.requiresReview == true
+                statusText = proposal.review.requiresReview
                     ? "Face detection is uncertain. Check and correct the markers."
                     : "Check the face markers before rigging."
             } catch {
+                guard frontGeneration == arilsImageGeneration else { return }
                 statusText = "Arils rigging failed: \(error)"
             }
         }
@@ -658,29 +733,46 @@ struct ImageRiggingView: View {
             statusText = "Import an image before building an Arils rig."
             return
         }
+        let frontGeneration = arilsImageGeneration
         arilsSelectedCandidate = candidate
         isArilsRigging = true
         statusText = LaMaInpaintingSettingsStore.isEnabled
             ? "Building Arils and applying LaMa underpaint…"
             : "Building Arils from the confirmed face layout…"
         Task { @MainActor in
-            defer { isArilsRigging = false }
+            defer {
+                if frontGeneration == arilsImageGeneration {
+                    isArilsRigging = false
+                }
+            }
             do {
                 let (pipeline, laMaClient) = makeArchiveRiggingPipeline()
+                let prepared = try await preparedFrontInput(
+                    for: cgImage,
+                    generation: frontGeneration,
+                    using: pipeline
+                )
+                guard frontGeneration == arilsImageGeneration else { return }
                 let avatar = try await pipeline.makeAvatar(
-                    from: cgImage,
+                    from: prepared,
                     selecting: candidate,
                     faceLayout: faceLayout
                 )
+                guard frontGeneration == arilsImageGeneration else { return }
                 arilsEngine = CharacterEngine(avatar: avatar)
                 arilsPreviewMode = .standard
                 isArilsPreviewOn = true
                 pendingArilsCandidate = nil
+                // Candidate discovery and face review are complete. The built
+                // avatar owns its textures, so release the decoded source and
+                // full-resolution masks rather than pinning them in the view.
+                arilsPreparedInput = nil
                 statusText = completedRiggingStatus(
                     base: "Arils preview. Save Pet keeps the corrected face alignment.",
                     laMaClient: laMaClient
                 )
             } catch {
+                guard frontGeneration == arilsImageGeneration else { return }
                 statusText = "Arils rigging failed: \(error)"
             }
         }
@@ -702,14 +794,24 @@ struct ImageRiggingView: View {
                 return
             }
             qualitySideFileName = url.lastPathComponent
+            qualitySideImageGeneration = UUID()
             qualitySideImage = sideImage
+            qualitySidePreparedInput = nil
             // A freshly imported side image invalidates any candidate chosen
             // for the previous one. The front image is unchanged, so any
             // front candidate already picked (Standard build or an earlier
             // Quality run) stays valid.
             qualitySideCandidate = nil
             qualitySideCandidates = []
+            qualitySideFaceLayoutProposal = nil
+            qualitySideFaceLayout = nil
             qualityFrontCandidates = []
+            isQualityAssessmentPresented = false
+            isQualityFrontCandidateSelectionPresented = false
+            isQualitySideCandidateSelectionPresented = false
+            isQualitySideFaceAlignmentPresented = false
+            let frontGeneration = arilsImageGeneration
+            let sideGeneration = qualitySideImageGeneration
             isArilsRigging = true
             statusText = "Looking for separate characters in the reference pair…"
             Task { @MainActor in
@@ -717,7 +819,17 @@ struct ImageRiggingView: View {
                     // Quality can start without a Standard build, so the
                     // front image may not have a chosen candidate yet.
                     if arilsSelectedCandidate == nil {
-                        let frontCandidates = try await AutoRigPipeline().subjectCandidates(from: frontCG)
+                        let pipeline = AutoRigPipeline()
+                        let prepared = try await preparedFrontInput(
+                            for: frontCG,
+                            generation: frontGeneration,
+                            using: pipeline
+                        )
+                        guard generationsAreCurrent(
+                            front: frontGeneration,
+                            side: sideGeneration
+                        ) else { return }
+                        let frontCandidates = pipeline.subjectCandidates(from: prepared)
                         if frontCandidates.count > 1 {
                             isArilsRigging = false
                             qualityFrontCandidates = frontCandidates
@@ -726,8 +838,16 @@ struct ImageRiggingView: View {
                             return
                         }
                     }
-                    await checkQualitySideCandidates(sideCG: sideCG)
+                    await checkQualitySideCandidates(
+                        sideCG: sideCG,
+                        frontGeneration: frontGeneration,
+                        sideGeneration: sideGeneration
+                    )
                 } catch {
+                    guard generationsAreCurrent(
+                        front: frontGeneration,
+                        side: sideGeneration
+                    ) else { return }
                     isArilsRigging = false
                     statusText = "2D Quality check failed: \(error)"
                 }
@@ -745,9 +865,15 @@ struct ImageRiggingView: View {
             statusText = "Could not read the front/profile image pair."
             return
         }
+        let frontGeneration = arilsImageGeneration
+        let sideGeneration = qualitySideImageGeneration
         isArilsRigging = true
         Task { @MainActor in
-            await checkQualitySideCandidates(sideCG: sideCG)
+            await checkQualitySideCandidates(
+                sideCG: sideCG,
+                frontGeneration: frontGeneration,
+                sideGeneration: sideGeneration
+            )
         }
     }
 
@@ -755,18 +881,43 @@ struct ImageRiggingView: View {
     /// selection sheet when there are several, otherwise proceeds straight
     /// to the pair assessment. Assumes `isArilsRigging` is already `true`
     /// and clears it (directly or via `runQualityAssessment`) when done.
-    private func checkQualitySideCandidates(sideCG: CGImage) async {
+    private func checkQualitySideCandidates(
+        sideCG: CGImage,
+        frontGeneration: UUID,
+        sideGeneration: UUID
+    ) async {
+        guard generationsAreCurrent(
+            front: frontGeneration,
+            side: sideGeneration
+        ) else { return }
         do {
-            let candidates = try await AutoRigPipeline().subjectCandidates(from: sideCG)
+            let pipeline = AutoRigPipeline()
+            let prepared = try await preparedQualitySideInput(
+                for: sideCG,
+                generation: sideGeneration,
+                using: pipeline
+            )
+            guard generationsAreCurrent(
+                front: frontGeneration,
+                side: sideGeneration
+            ) else { return }
+            let candidates = pipeline.subjectCandidates(from: prepared)
             if candidates.count > 1 {
                 isArilsRigging = false
                 qualitySideCandidates = candidates
                 statusText = "Choose the character in the side reference."
                 isQualitySideCandidateSelectionPresented = true
             } else {
-                await runQualityAssessment()
+                await runQualityAssessment(
+                    frontGeneration: frontGeneration,
+                    sideGeneration: sideGeneration
+                )
             }
         } catch {
+            guard generationsAreCurrent(
+                front: frontGeneration,
+                side: sideGeneration
+            ) else { return }
             isArilsRigging = false
             statusText = "2D Quality check failed: \(error)"
         }
@@ -775,17 +926,36 @@ struct ImageRiggingView: View {
     /// Re-enters the Quality assessment flow after the user picked a
     /// candidate from the side-reference multi-subject sheet.
     private func continueQualityAssessmentAfterSideCandidateSelection() {
+        let frontGeneration = arilsImageGeneration
+        let sideGeneration = qualitySideImageGeneration
         isArilsRigging = true
         Task { @MainActor in
-            await runQualityAssessment()
+            await runQualityAssessment(
+                frontGeneration: frontGeneration,
+                sideGeneration: sideGeneration
+            )
         }
     }
 
     /// Runs `assessQualityPair` using the current `image`/`qualitySideImage`
     /// and the selected front/side candidates. Assumes `isArilsRigging` is
     /// already `true` and clears it when done.
-    private func runQualityAssessment() async {
-        defer { isArilsRigging = false }
+    private func runQualityAssessment(
+        frontGeneration: UUID,
+        sideGeneration: UUID
+    ) async {
+        guard generationsAreCurrent(
+            front: frontGeneration,
+            side: sideGeneration
+        ) else { return }
+        defer {
+            if generationsAreCurrent(
+                front: frontGeneration,
+                side: sideGeneration
+            ) {
+                isArilsRigging = false
+            }
+        }
         guard let frontImage = image,
               let sideImage = qualitySideImage,
               let frontCG = frontImage.cgImage(forProposedRect: nil, context: nil, hints: nil),
@@ -795,18 +965,46 @@ struct ImageRiggingView: View {
         }
         statusText = "Checking the 2D Quality reference pair…"
         do {
-            qualityAssessment = try await AutoRigPipeline().assessQualityPair(
-                front: frontCG,
-                side: sideCG,
+            let pipeline = AutoRigPipeline()
+            let preparedFront = try await preparedFrontInput(
+                for: frontCG,
+                generation: frontGeneration,
+                using: pipeline
+            )
+            guard generationsAreCurrent(
+                front: frontGeneration,
+                side: sideGeneration
+            ) else { return }
+            let preparedSide = try await preparedQualitySideInput(
+                for: sideCG,
+                generation: sideGeneration,
+                using: pipeline
+            )
+            guard generationsAreCurrent(
+                front: frontGeneration,
+                side: sideGeneration
+            ) else { return }
+            let assessment = try await pipeline.assessQualityPair(
+                front: preparedFront,
+                side: preparedSide,
                 sideFileName: qualitySideFileName,
                 frontCandidate: arilsSelectedCandidate,
                 sideCandidate: qualitySideCandidate
             )
+            guard generationsAreCurrent(
+                front: frontGeneration,
+                side: sideGeneration
+            ) else { return }
+            qualityAssessment = assessment
             isQualityAssessmentPresented = true
-            statusText = qualityAssessment?.warnings.isEmpty == true
+            statusText = assessment.warnings.isEmpty
                 ? "2D Quality references look usable."
                 : "2D Quality needs review before use."
         } catch {
+            guard generationsAreCurrent(
+                front: frontGeneration,
+                side: sideGeneration
+            ) else { return }
             statusText = "2D Quality check failed: \(error)"
         }
     }
@@ -819,38 +1017,251 @@ struct ImageRiggingView: View {
             statusText = "Choose both front and side images before building 2D Quality."
             return
         }
+        let frontGeneration = arilsImageGeneration
+        let sideGeneration = qualitySideImageGeneration
         isQualityAssessmentPresented = false
         isArilsRigging = true
         statusText = LaMaInpaintingSettingsStore.isEnabled
             ? "Building Arils-2D-Quality and applying LaMa underpaint…"
             : "Building Arils-2D-Quality…"
         Task { @MainActor in
-            defer { isArilsRigging = false }
+            defer {
+                if generationsAreCurrent(
+                    front: frontGeneration,
+                    side: sideGeneration
+                ) {
+                    isArilsRigging = false
+                }
+            }
             do {
                 let (pipeline, laMaClient) = makeArchiveRiggingPipeline()
+                let preparedFront = try await preparedFrontInput(
+                    for: frontCG,
+                    generation: frontGeneration,
+                    using: pipeline
+                )
+                guard generationsAreCurrent(
+                    front: frontGeneration,
+                    side: sideGeneration
+                ) else { return }
+                let preparedSide = try await preparedQualitySideInput(
+                    for: sideCG,
+                    generation: sideGeneration,
+                    using: pipeline
+                )
+                guard generationsAreCurrent(
+                    front: frontGeneration,
+                    side: sideGeneration
+                ) else { return }
                 let archive = try await pipeline.makeQualityArchive(
-                    front: frontCG,
-                    side: sideCG,
+                    front: preparedFront,
+                    side: preparedSide,
                     sideDirection: qualitySideDirection,
                     sideFileName: qualitySideFileName,
                     frontCandidate: arilsSelectedCandidate,
                     sideCandidate: qualitySideCandidate,
-                    frontFaceLayout: arilsFaceLayout
+                    frontFaceLayout: arilsFaceLayout,
+                    sideFaceLayout: qualitySideFaceLayout
                 )
+                guard generationsAreCurrent(
+                    front: frontGeneration,
+                    side: sideGeneration
+                ) else { return }
                 let engine = try QualityCharacterEngine(archive: archive)
                 engine.automaticTurn = isQualityAutoTurnOn
                 qualityEngine = engine
                 arilsPreviewMode = .quality3D
                 qualityEngine?.hybrid3DEnabled = true
                 isArilsPreviewOn = true
+                // The archive/engine now owns all rendered textures. Release
+                // both heavyweight preparation tokens after the successful
+                // front+side Build.
+                arilsPreparedInput = nil
+                qualitySidePreparedInput = nil
                 let baseStatus = archive.assessment.warnings.isEmpty
                     ? "Arils-2D-Quality preview is ready."
                     : "Arils-2D-Quality preview is ready with reference warnings."
                 statusText = completedRiggingStatus(base: baseStatus, laMaClient: laMaClient)
             } catch {
+                guard generationsAreCurrent(
+                    front: frontGeneration,
+                    side: sideGeneration
+                ) else { return }
                 statusText = "Arils-2D-Quality build failed: \(error)"
             }
         }
+    }
+
+    /// Quality used to expose manual correction only for the frontal image,
+    /// even though the pipeline already accepted `sideFaceLayout`. A profile
+    /// or three-quarter face is the more failure-prone estimate, so review it
+    /// explicitly before the archive is built.
+    private func beginQualitySideAlignment() {
+        isQualityAssessmentPresented = false
+        guard let sideImage = qualitySideImage,
+              let sideCG = sideImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            statusText = "Choose a side reference before adjusting its face alignment."
+            return
+        }
+        let frontGeneration = arilsImageGeneration
+        let sideGeneration = qualitySideImageGeneration
+        if qualitySideFaceLayoutProposal != nil {
+            // When invoked from the assessment sheet, let that presentation
+            // dismiss before opening the cached alignment sheet. Presenting
+            // both in the same run-loop turn can make AppKit ignore the second.
+            Task { @MainActor in
+                await Task.yield()
+                guard generationsAreCurrent(
+                    front: frontGeneration,
+                    side: sideGeneration
+                ) else { return }
+                isQualitySideFaceAlignmentPresented = true
+            }
+            return
+        }
+        isArilsRigging = true
+        statusText = "Detecting face markers in the Quality side reference…"
+        Task { @MainActor in
+            defer {
+                if generationsAreCurrent(
+                    front: frontGeneration,
+                    side: sideGeneration
+                ) {
+                    isArilsRigging = false
+                }
+            }
+            do {
+                let pipeline = AutoRigPipeline()
+                let prepared = try await preparedQualitySideInput(
+                    for: sideCG,
+                    generation: sideGeneration,
+                    using: pipeline
+                )
+                guard generationsAreCurrent(
+                    front: frontGeneration,
+                    side: sideGeneration
+                ) else { return }
+                let proposal = try await pipeline.faceLayoutProposal(
+                    from: prepared,
+                    selecting: qualitySideCandidate
+                )
+                guard generationsAreCurrent(
+                    front: frontGeneration,
+                    side: sideGeneration
+                ) else { return }
+                qualitySideFaceLayoutProposal = proposal
+                isQualitySideFaceAlignmentPresented = true
+                statusText = proposal.review.requiresReview
+                    ? "Side-face detection is uncertain. Correct the markers before Build."
+                    : "Check the side-reference markers before Build."
+            } catch {
+                guard generationsAreCurrent(
+                    front: frontGeneration,
+                    side: sideGeneration
+                ) else { return }
+                // A true profile may be outside the front-biased estimator's
+                // domain. Do not dead-end the Quality flow: present a clearly
+                // uncertain template that the user must place manually.
+                qualitySideFaceLayoutProposal = fallbackSideFaceProposal(
+                    imageSize: CGSize(width: sideCG.width, height: sideCG.height)
+                )
+                isQualitySideFaceAlignmentPresented = true
+                statusText = "Side-face detection failed. Place the template markers manually before Build."
+            }
+        }
+    }
+
+    private func fallbackSideFaceProposal(imageSize: CGSize) -> FaceLayoutProposal {
+        let normalized = qualitySideCandidate?.normalizedBounds
+            ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+        let subject = CGRect(
+            x: normalized.minX * imageSize.width,
+            y: normalized.minY * imageSize.height,
+            width: normalized.width * imageSize.width,
+            height: normalized.height * imageSize.height
+        )
+        let headWidth = subject.width * 0.72
+        let headHeight = min(subject.height * 0.48, headWidth * 1.15)
+        let head = CGRect(
+            x: subject.midX - headWidth * 0.5,
+            y: subject.minY,
+            width: headWidth,
+            height: headHeight
+        )
+        let layout = FaceLayout(
+            headRect: head,
+            eyeLeftRect: CGRect(
+                x: head.minX + head.width * 0.23,
+                y: head.minY + head.height * 0.48,
+                width: head.width * 0.17,
+                height: head.height * 0.10
+            ),
+            eyeRightRect: CGRect(
+                x: head.minX + head.width * 0.60,
+                y: head.minY + head.height * 0.48,
+                width: head.width * 0.17,
+                height: head.height * 0.10
+            ),
+            mouthRect: CGRect(
+                x: head.minX + head.width * 0.42,
+                y: head.minY + head.height * 0.76,
+                width: head.width * 0.16,
+                height: head.height * 0.08
+            ),
+            confidence: 0.05
+        )
+        return FaceLayoutProposal(
+            layout: layout,
+            review: FaceLayoutReview(
+                confidence: 0.05,
+                issues: [.lowEstimatorConfidence]
+            )
+        )
+    }
+
+    @MainActor
+    private func preparedFrontInput(
+        for image: CGImage,
+        generation: UUID,
+        using pipeline: AutoRigPipeline
+    ) async throws -> PreparedRiggingInput {
+        guard generation == arilsImageGeneration else {
+            throw CancellationError()
+        }
+        if let arilsPreparedInput {
+            return arilsPreparedInput
+        }
+        let prepared = try await pipeline.prepare(image: image)
+        guard generation == arilsImageGeneration else {
+            throw CancellationError()
+        }
+        arilsPreparedInput = prepared
+        return prepared
+    }
+
+    @MainActor
+    private func preparedQualitySideInput(
+        for image: CGImage,
+        generation: UUID,
+        using pipeline: AutoRigPipeline
+    ) async throws -> PreparedRiggingInput {
+        guard generation == qualitySideImageGeneration else {
+            throw CancellationError()
+        }
+        if let qualitySidePreparedInput {
+            return qualitySidePreparedInput
+        }
+        let prepared = try await pipeline.prepare(image: image)
+        guard generation == qualitySideImageGeneration else {
+            throw CancellationError()
+        }
+        qualitySidePreparedInput = prepared
+        return prepared
+    }
+
+    @MainActor
+    private func generationsAreCurrent(front: UUID, side: UUID) -> Bool {
+        front == arilsImageGeneration && side == qualitySideImageGeneration
     }
 
     /// LaMa is archive-build-only and opt-in. Candidate discovery and face
@@ -994,7 +1405,14 @@ private struct ArilsFaceAlignmentSheet: View {
 
     private let pixelSize: CGSize
     @State private var layout: FaceLayout
+    @State private var automaticSourceID: String
     @State private var selectedFeature: Feature = .head
+    @State private var aiCoordinator = ArilsAIAdjustmentCoordinator()
+    @State private var aiTask: Task<Void, Never>?
+    @State private var aiProposal: ArilsAIAdjustmentProposal?
+    @State private var layoutBeforeAI: FaceLayout?
+    @State private var aiError: String?
+    @State private var isExternalSendConfirmationPresented = false
 
     init(
         image: NSImage,
@@ -1013,6 +1431,7 @@ private struct ArilsFaceAlignmentSheet: View {
             pixelSize = image.size
         }
         _layout = State(initialValue: initialLayout ?? proposal.layout)
+        _automaticSourceID = State(initialValue: proposal.sourceID)
     }
 
     var body: some View {
@@ -1049,45 +1468,68 @@ private struct ArilsFaceAlignmentSheet: View {
                 .frame(minWidth: 500, minHeight: 500)
                 .background(.black.opacity(0.16), in: RoundedRectangle(cornerRadius: 12))
 
-                VStack(alignment: .leading, spacing: 12) {
-                    Picker("Marker", selection: $selectedFeature) {
-                        ForEach(Feature.allCases) { feature in
-                            Text(feature.rawValue).tag(feature)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Picker("Marker", selection: $selectedFeature) {
+                            ForEach(Feature.allCases) { feature in
+                                Text(feature.rawValue).tag(feature)
+                            }
                         }
-                    }
 
-                    coordinateSlider("X", component: .x)
-                    coordinateSlider("Y", component: .y)
-                    coordinateSlider("Width", component: .width)
-                    coordinateSlider("Height", component: .height)
+                        if automaticChoices.count > 1 {
+                            Picker("Detection candidate", selection: $automaticSourceID) {
+                                ForEach(automaticChoices) { candidate in
+                                    Text(candidate.sourceLabel).tag(candidate.id)
+                                }
+                            }
+                            .onChange(of: automaticSourceID) {
+                                selectAutomaticCandidate()
+                            }
 
-                    Divider()
-                    Label(
-                        "Automatic confidence: \(Int((proposal.review.confidence * 100).rounded()))%",
-                        systemImage: proposal.review.requiresReview
-                            ? "exclamationmark.triangle.fill"
-                            : "checkmark.circle.fill"
-                    )
-                    .foregroundStyle(proposal.review.requiresReview ? .orange : .green)
-
-                    if proposal.review.issues.isEmpty {
-                        Text("No geometric warning was found. Visual confirmation is still recommended.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(proposal.review.issues, id: \.self) { issue in
-                            Text("• \(message(for: issue))")
+                            Text("Candidates are reviewed independently. Switching does not build or save anything.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
-                    }
 
-                    Spacer()
-                    Button("Reset to automatic") {
-                        layout = proposal.layout
+                        coordinateSlider("X", component: .x)
+                        coordinateSlider("Y", component: .y)
+                        coordinateSlider("Width", component: .width)
+                        coordinateSlider("Height", component: .height)
+
+                        Divider()
+                        Label(
+                            "Automatic confidence: \(Int((selectedAutomaticChoice.review.confidence * 100).rounded()))%",
+                            systemImage: selectedAutomaticChoice.review.requiresReview
+                                ? "exclamationmark.triangle.fill"
+                                : "checkmark.circle.fill"
+                        )
+                        .foregroundStyle(selectedAutomaticChoice.review.requiresReview ? .orange : .green)
+
+                        if selectedAutomaticChoice.review.issues.isEmpty {
+                            Text("No geometric warning was found. Visual confirmation is still recommended.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ForEach(selectedAutomaticChoice.review.issues, id: \.self) { issue in
+                                Text("• \(message(for: issue))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        Text("The head box is a search area. Arils follows the nearby subject silhouette and facial markers to build a soft curved head/neck mask.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        Divider()
+                        aiAdjustmentControls
+
+                        Button("Reset to automatic") {
+                            resetToAutomatic()
+                        }
                     }
                 }
-                .frame(width: 270)
+                .frame(width: 300)
             }
 
             HStack {
@@ -1097,14 +1539,189 @@ private struct ArilsFaceAlignmentSheet: View {
                         .foregroundStyle(.orange)
                 }
                 Spacer()
-                Button("Cancel", action: cancel)
-                Button("Build with this alignment") { build(layout) }
+                Button("Cancel") {
+                    stopAIWork()
+                    cancel()
+                }
+                Button(aiProposal == nil ? "Build with this alignment" : "Approve AI alignment and build") {
+                    stopAIWork()
+                    build(layout)
+                }
                     .buttonStyle(.borderedProminent)
                     .disabled(!layoutIsValid)
             }
         }
         .padding(24)
-        .frame(width: 860, height: 680)
+        .frame(width: 900, height: 700)
+        .alert(
+            "Send image to \(aiSettings.provider.label)?",
+            isPresented: $isExternalSendConfirmationPresented
+        ) {
+            Button("Cancel", role: .cancel) {}
+            Button("Send image") { startAISuggestion() }
+        } message: {
+            Text("A temporary copy of this image and its current marker coordinates will be sent through the configured localhost \(aiSettings.provider.label) connection. The returned proposal will still require your approval.")
+        }
+        .onDisappear { stopAIWork() }
+    }
+
+    @ViewBuilder
+    private var aiAdjustmentControls: some View {
+        let settings = aiSettings
+
+        Label("AI alignment suggestion", systemImage: "wand.and.stars")
+            .font(.callout.weight(.semibold))
+
+        Text("Reviewer: \(settings.provider.label). The suggestion only moves the markers in this preview; it cannot build or save the rig.")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+
+        if aiCoordinator.isWorking {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(aiCoordinator.status.isEmpty ? "Reviewing alignment..." : aiCoordinator.status)
+                    .font(.caption)
+            }
+        }
+
+        if let approval = aiCoordinator.pendingApproval {
+            VStack(alignment: .leading, spacing: 8) {
+                Label(approval.title, systemImage: "checkmark.shield")
+                    .font(.caption.weight(.semibold))
+                Text(approval.detail)
+                    .font(.caption2.monospaced())
+                    .textSelection(.enabled)
+                HStack {
+                    Button("Decline") { aiCoordinator.resolvePendingApproval(approved: false) }
+                    Button("Allow once") { aiCoordinator.resolvePendingApproval(approved: true) }
+                        .buttonStyle(.borderedProminent)
+                }
+            }
+            .padding(10)
+            .background(.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+        }
+
+        if let aiProposal {
+            VStack(alignment: .leading, spacing: 5) {
+                Label(
+                    "\(aiProposal.provider.label) confidence: \(Int((aiProposal.confidence * 100).rounded()))%",
+                    systemImage: "eye.circle.fill"
+                )
+                .font(.caption.weight(.semibold))
+                if !aiProposal.explanation.isEmpty {
+                    Text(aiProposal.explanation)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Text("Review the overlaid markers, adjust them if needed, then use the approval-and-build button below.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(10)
+            .background(.green.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+        }
+
+        if let aiError {
+            Label(aiError, systemImage: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(.orange)
+        }
+
+        HStack {
+            Button(aiProposal == nil ? "Suggest with AI" : "Ask AI again") {
+                requestAISuggestion()
+            }
+            .disabled(aiCoordinator.isWorking)
+
+            if aiProposal != nil {
+                Button("Revert AI suggestion") { revertAISuggestion() }
+                    .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private var aiSettings: ArilsAISettings {
+        ArilsAISettingsStore.current
+    }
+
+    private var automaticChoices: [FaceLayoutAlternative] {
+        [
+            FaceLayoutAlternative(
+                id: proposal.sourceID,
+                sourceLabel: proposal.sourceLabel,
+                layout: proposal.layout,
+                review: proposal.review
+            )
+        ] + proposal.alternatives
+    }
+
+    private var selectedAutomaticChoice: FaceLayoutAlternative {
+        automaticChoices.first { $0.id == automaticSourceID } ?? automaticChoices[0]
+    }
+
+    private func requestAISuggestion() {
+        if aiSettings.provider.isExternal {
+            isExternalSendConfirmationPresented = true
+        } else {
+            startAISuggestion()
+        }
+    }
+
+    private func startAISuggestion() {
+        stopAIWork()
+        let currentLayout = layout
+        let provider = aiSettings.provider
+        layoutBeforeAI = currentLayout
+        aiProposal = nil
+        aiError = nil
+        aiTask = Task { @MainActor in
+            do {
+                let suggestion = try await aiCoordinator.suggest(
+                    image: image,
+                    currentLayout: currentLayout,
+                    review: selectedAutomaticChoice.review,
+                    provider: provider
+                )
+                try Task.checkCancellation()
+                layout = suggestion.layout
+                aiProposal = suggestion
+            } catch is CancellationError {
+                // Closing the sheet or starting another request intentionally cancels this review.
+            } catch {
+                aiError = error.localizedDescription
+            }
+        }
+    }
+
+    private func revertAISuggestion() {
+        if let layoutBeforeAI {
+            layout = layoutBeforeAI
+        }
+        layoutBeforeAI = nil
+        aiProposal = nil
+        aiError = nil
+    }
+
+    private func resetToAutomatic() {
+        stopAIWork()
+        layout = selectedAutomaticChoice.layout
+        layoutBeforeAI = nil
+        aiProposal = nil
+        aiError = nil
+    }
+
+    private func selectAutomaticCandidate() {
+        stopAIWork()
+        layout = selectedAutomaticChoice.layout
+        layoutBeforeAI = nil
+        aiProposal = nil
+        aiError = nil
+    }
+
+    private func stopAIWork() {
+        aiTask?.cancel()
+        aiTask = nil
+        aiCoordinator.cancel()
     }
 
     private enum RectComponent { case x, y, width, height }
@@ -1394,7 +2011,7 @@ private struct QualityPairAssessmentSheet: View {
             }
             HStack {
                 Spacer()
-                Button("Use 2D Quality", action: useQuality)
+                Button("Review side alignment", action: useQuality)
                     .buttonStyle(.borderedProminent)
                 Button("Close", action: dismiss)
                     .keyboardShortcut(.defaultAction)

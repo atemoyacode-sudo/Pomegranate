@@ -11,6 +11,8 @@ final class TrilobiteEngine {
     private let audioQueue = DispatchQueue(label: "Pomegranate.trilobite.audio")
     private let videoDelegate = TrilobiteVideoDelegate()
     private let audioDelegate = TrilobiteAudioDelegate()
+    private let notificationCenter: NotificationCenter
+    private var speechCaptureObservers: [NSObjectProtocol] = []
 
     private var videoInput: AVCaptureDeviceInput?
     private var audioInput: AVCaptureDeviceInput?
@@ -19,18 +21,42 @@ final class TrilobiteEngine {
     private var lastFaceAnalysis = Date.distantPast
     private var latestFaceAnalysisID = 0
     private var smoothedAudioLevel = 0.0
-    private var conversationAudioCaptureActive = false
+    private var smoothedFaceAnalysisDurationMilliseconds = 0.0
+    private(set) var conversationAudioCaptureActive = false
 
     private(set) var snapshot = TrilobiteInputSnapshot.inactive
 
-    init() {
+    init(notificationCenter: NotificationCenter = .default) {
+        self.notificationCenter = notificationCenter
         videoDelegate.onSample = { [weak self] sampleBuffer in
             self?.processVideo(sampleBuffer)
         }
         audioDelegate.onSample = { [weak self] sampleBuffer in
             self?.processAudio(sampleBuffer)
         }
+        speechCaptureObservers = [
+            notificationCenter.addObserver(
+                forName: .pomegranateSpeechCaptureWillStart,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                self?.setConversationAudioCaptureActive(true)
+            },
+            notificationCenter.addObserver(
+                forName: .pomegranateSpeechCaptureDidStop,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                self?.setConversationAudioCaptureActive(false)
+            },
+        ]
         refreshPermissions()
+    }
+
+    deinit {
+        for observer in speechCaptureObservers {
+            notificationCenter.removeObserver(observer)
+        }
     }
 
     func setCameraEnabled(_ isEnabled: Bool) {
@@ -203,7 +229,8 @@ final class TrilobiteEngine {
 
     private func processVideo(_ sampleBuffer: CMSampleBuffer) {
         let now = Date()
-        guard now.timeIntervalSince(lastFaceAnalysis) > 0.14 else {
+        let analysisInterval = 1 / TrilobiteFaceMetrics.targetAnalysisHertz
+        guard now.timeIntervalSince(lastFaceAnalysis) >= analysisInterval else {
             return
         }
         lastFaceAnalysis = now
@@ -217,9 +244,17 @@ final class TrilobiteEngine {
             return
         }
 
-        let request = VNDetectFaceRectanglesRequest { [weak self] request, _ in
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        let request = VNDetectFaceLandmarksRequest { [weak self] request, _ in
+            let durationMilliseconds = (
+                ProcessInfo.processInfo.systemUptime - startedAt
+            ) * 1_000
             Task { @MainActor in
-                self?.handleFaceResults(request.results as? [VNFaceObservation], analysisID: analysisID)
+                self?.handleFaceResults(
+                    request.results as? [VNFaceObservation],
+                    analysisID: analysisID,
+                    durationMilliseconds: durationMilliseconds
+                )
             }
         }
 
@@ -227,16 +262,25 @@ final class TrilobiteEngine {
         do {
             try handler.perform([request])
         } catch {
+            let durationMilliseconds = (
+                ProcessInfo.processInfo.systemUptime - startedAt
+            ) * 1_000
             Task { @MainActor in
+                self.recordFaceAnalysisDuration(durationMilliseconds)
                 self.clearFace(analysisID: analysisID)
             }
         }
     }
 
-    private func handleFaceResults(_ faces: [VNFaceObservation]?, analysisID: Int) {
+    private func handleFaceResults(
+        _ faces: [VNFaceObservation]?,
+        analysisID: Int,
+        durationMilliseconds: Double
+    ) {
         guard analysisID == latestFaceAnalysisID else {
             return
         }
+        recordFaceAnalysisDuration(durationMilliseconds)
 
         guard let face = faces?.max(by: { $0.boundingBox.width * $0.boundingBox.height < $1.boundingBox.width * $1.boundingBox.height }) else {
             clearFace(analysisID: analysisID)
@@ -251,7 +295,45 @@ final class TrilobiteEngine {
         snapshot.faceArea = box.width * box.height
         snapshot.gazeX = (centerX - 0.5) * 28
         snapshot.gazeY = (0.5 - centerY) * 18
+        snapshot.faceYawDegrees = Self.degrees(face.yaw)
+        snapshot.facePitchDegrees = Self.degrees(face.pitch)
+        snapshot.faceRollDegrees = Self.degrees(face.roll)
+        snapshot.leftEyeAspectRatio = Self.aspectRatio(face.landmarks?.leftEye)
+        snapshot.rightEyeAspectRatio = Self.aspectRatio(face.landmarks?.rightEye)
+        snapshot.mouthAspectRatio = Self.aspectRatio(face.landmarks?.outerLips)
+        snapshot.faceTrackingConfidence = Double(face.confidence)
+        snapshot.faceLandmarksAvailable = face.landmarks != nil
         snapshot.updatedAt = .now
+    }
+
+    private static func degrees(_ radians: NSNumber?) -> Double {
+        guard let radians else {
+            return 0
+        }
+        let value = radians.doubleValue
+        return value.isFinite ? value * 180 / .pi : 0
+    }
+
+    private static func aspectRatio(_ region: VNFaceLandmarkRegion2D?) -> Double {
+        guard let region, region.pointCount >= 2 else {
+            return 0
+        }
+        return TrilobiteFaceMetrics.aspectRatio(points: region.normalizedPoints)
+    }
+
+    private func recordFaceAnalysisDuration(_ durationMilliseconds: Double) {
+        guard durationMilliseconds.isFinite, durationMilliseconds >= 0 else {
+            return
+        }
+        if smoothedFaceAnalysisDurationMilliseconds == 0 {
+            smoothedFaceAnalysisDurationMilliseconds = durationMilliseconds
+        } else {
+            smoothedFaceAnalysisDurationMilliseconds =
+                smoothedFaceAnalysisDurationMilliseconds * 0.8
+                + durationMilliseconds * 0.2
+        }
+        snapshot.faceAnalysisDurationMilliseconds =
+            smoothedFaceAnalysisDurationMilliseconds
     }
 
     private func clearFace(analysisID: Int? = nil) {
@@ -264,6 +346,14 @@ final class TrilobiteEngine {
         snapshot.faceArea = 0
         snapshot.gazeX = 0
         snapshot.gazeY = 0
+        snapshot.faceYawDegrees = 0
+        snapshot.facePitchDegrees = 0
+        snapshot.faceRollDegrees = 0
+        snapshot.leftEyeAspectRatio = 0
+        snapshot.rightEyeAspectRatio = 0
+        snapshot.mouthAspectRatio = 0
+        snapshot.faceTrackingConfidence = 0
+        snapshot.faceLandmarksAvailable = false
         snapshot.updatedAt = .now
     }
 

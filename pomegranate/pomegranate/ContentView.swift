@@ -26,7 +26,7 @@ struct ContentView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(maxWidth: 320)
+            .frame(maxWidth: 500)
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
             .pomegranateGlassSurface(palette: palette, cornerRadius: 18)
@@ -34,18 +34,20 @@ struct ContentView: View {
             stage(palette)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            Picker("Motion State", selection: stateBinding) {
-                ForEach(MotionState.allCases) { state in
-                    Text(state.label).tag(state)
+            if experienceMode != .aiSetup {
+                Picker("Motion State", selection: stateBinding) {
+                    ForEach(MotionState.allCases) { state in
+                        Text(state.label).tag(state)
+                    }
                 }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(maxWidth: 360)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .pomegranateGlassSurface(palette: palette, cornerRadius: 18)
+                .padding(.bottom, 6)
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(maxWidth: 360)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .pomegranateGlassSurface(palette: palette, cornerRadius: 18)
-            .padding(.bottom, 6)
 
             if isDebugPanelVisible {
                 VStack(spacing: 12) {
@@ -87,12 +89,6 @@ struct ContentView: View {
         }
         .tint(PomegranateBrand.accent)
         .preferredColorScheme(appearance.preferredColorScheme)
-        .onReceive(NotificationCenter.default.publisher(for: .pomegranateSpeechCaptureWillStart)) { _ in
-            trilobite.setConversationAudioCaptureActive(true)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .pomegranateSpeechCaptureDidStop)) { _ in
-            trilobite.setConversationAudioCaptureActive(false)
-        }
     }
 
     @ViewBuilder
@@ -106,6 +102,10 @@ struct ContentView: View {
             ) { parameters, _ in
                 CharacterRenderer(parameters: parameters)
                     .frame(maxWidth: 360)
+            }
+        case .aiSetup:
+            ArilsAISetupView(palette: palette) {
+                experienceMode = .rigging
             }
         case .official:
             OfficialCharacterView(
@@ -130,6 +130,8 @@ struct ContentView: View {
         switch experienceMode {
         case .prototype:
             CGSize(width: 460, height: 580)
+        case .aiSetup:
+            CGSize(width: 780, height: 650)
         case .official:
             CGSize(width: 700, height: 640)
         case .rigging:
@@ -331,6 +333,14 @@ private struct TrilobiteDebugView: View {
                 debugItem("faceDetected", input.faceDetected ? "true" : "false")
                 debugItem("gazeX", String(format: "%.1f", input.gazeX))
                 debugItem("gazeY", String(format: "%.1f", input.gazeY))
+                debugItem(
+                    "face Vision",
+                    String(
+                        format: "%.1fms %@",
+                        input.faceAnalysisDurationMilliseconds,
+                        input.faceAnalysisFitsSevenHertzBudget ? "7Hz ok" : "over"
+                    )
+                )
             }
         }
         .font(.caption.monospaced())
@@ -361,6 +371,7 @@ private struct TrilobiteDebugView: View {
 
 private enum ExperienceMode: String, CaseIterable, Identifiable {
     case prototype
+    case aiSetup
     case official
     case rigging
 
@@ -370,6 +381,8 @@ private enum ExperienceMode: String, CaseIterable, Identifiable {
         switch self {
         case .prototype:
             "Prototype"
+        case .aiSetup:
+            "Setting with AI"
         case .official:
             "Official"
         case .rigging:

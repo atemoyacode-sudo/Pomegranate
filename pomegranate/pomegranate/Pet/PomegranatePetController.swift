@@ -22,6 +22,7 @@ final class PomegranatePetController: NSObject, NSWindowDelegate {
     private var isReaderExpanded = false
     private var fallbackMode: EvasionFallbackMode = .none
     private var hasEmittedSessionCue = false
+    private var trilobite: TrilobiteEngine?
 
     private override init() {
         super.init()
@@ -41,6 +42,15 @@ final class PomegranatePetController: NSObject, NSWindowDelegate {
             Task { @MainActor in
                 self?.handleMouseDown(event)
             }
+        }
+    }
+
+    /// Supplies the app-owned local input engine to future and existing pet
+    /// views. The snapshot itself remains permission-gated by TrilobiteEngine.
+    func setTrilobiteEngine(_ engine: TrilobiteEngine) {
+        trilobite = engine
+        if let asset = PetCharacterStore.load(), petWindow != nil {
+            petWindow?.contentView = makeContentView(for: asset)
         }
     }
 
@@ -193,6 +203,7 @@ final class PomegranatePetController: NSObject, NSWindowDelegate {
         let hostingView = NSHostingView(
             rootView: PetFloatingView(
                 asset: asset,
+                trilobite: trilobite,
                 onClose: { [weak self] in
                     self?.hidePet()
                 },

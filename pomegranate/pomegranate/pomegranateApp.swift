@@ -12,6 +12,9 @@ struct PomegranateApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView(core: core, trilobite: trilobite)
+                .onAppear {
+                    PomegranatePetController.shared.setTrilobiteEngine(trilobite)
+                }
         }
         .windowResizability(.contentSize)
 

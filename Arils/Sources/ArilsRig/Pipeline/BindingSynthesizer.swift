@@ -150,6 +150,7 @@ public enum BindingSynthesizer {
             )
         }
 
+        let mouthMesh = DeformableMesh.grid(rect: plan.mouthRect, columns: 4, rows: 4)
         let mouth = AvatarPart(
             id: "mouth",
             kind: .mouth,
@@ -157,14 +158,13 @@ public enum BindingSynthesizer {
             rect: plan.mouthRect,
             pivot: SIMD2(0.5, 0.3),
             zOrder: 20,
-            mesh: .grid(rect: plan.mouthRect, columns: 4, rows: 4),
+            mesh: mouthMesh,
             deformations: [
-                // Opening stretches the mouth downward from its upper lip and
-                // narrows it a little, like a spoken "あ".
-                .scale(parameter: .mouthOpen, pivot: SIMD2(0.5, 0.25), gainX: -0.10, gainY: 0.9),
-                .translate(parameter: .mouthOpen, gainX: 0, gainY: 0.03),
-                // Form: +1 wide and flat ("い"), -1 narrow and tall ("お").
-                .scale(parameter: .mouthForm, pivot: SIMD2(0.5, 0.5), gainX: 0.18, gainY: -0.10),
+                .warpKeyform(
+                    parameterX: .mouthOpen,
+                    parameterY: .mouthForm,
+                    keys: LayerFactory.mouthWarpKeyforms(mesh: mouthMesh)
+                ),
             ]
         )
 
@@ -174,7 +174,7 @@ public enum BindingSynthesizer {
         ])
 
         return AvatarRig(
-            formatVersion: 1,
+            formatVersion: AvatarRig.currentFormatVersion,
             imageWidth: plan.imageWidth,
             imageHeight: plan.imageHeight,
             parts: [
@@ -197,7 +197,8 @@ public enum BindingSynthesizer {
         plan: PartPlan,
         depthMap: DepthMap,
         depthScalePixels: Float? = nil,
-        maximumHeadDepthPixels: Float? = nil
+        maximumHeadDepthPixels: Float? = nil,
+        headMeshResolution: Int = 12
     ) -> AvatarRig {
         var rig = makeRig(plan: plan)
         rig.formatVersion = AvatarRig.currentFormatVersion
@@ -207,6 +208,10 @@ public enum BindingSynthesizer {
         }
         for index in rig.parts.indices {
             var part = rig.parts[index]
+            if part.kind == .head, headMeshResolution > 12 {
+                let resolution = min(max(headMeshResolution, 12), 48)
+                part.mesh = .grid(rect: part.rect, columns: resolution, rows: resolution)
+            }
             let capsHeadSurface = switch part.kind {
             case .head, .eyeLeft, .eyeRight, .mouth:
                 true

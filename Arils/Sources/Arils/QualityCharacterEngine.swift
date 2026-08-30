@@ -6,6 +6,16 @@ import ArilsCore
 import ArilsMotion
 import ArilsRig
 
+public struct QualityRenderActivitySnapshot: Sendable, Equatable {
+    public var activeRendererCount: Int
+    public var totalRenderedFrames: UInt64
+
+    public init(activeRendererCount: Int, totalRenderedFrames: UInt64) {
+        self.activeRendererCount = activeRendererCount
+        self.totalRenderedFrames = totalRenderedFrames
+    }
+}
+
 /// Two-view companion to `CharacterEngine` for Arils-2D-Quality. Standard
 /// Arils remains a separate, always available rendering mode.
 @MainActor
@@ -52,7 +62,7 @@ public final class QualityCharacterEngine {
                 // value. Resume from the visible pose instead of snapping to
                 // stale spring state on the first automatic tick.
                 turnModel.snap(turn: viewTurn, pitch: viewPitch)
-                updateTurnTimer()
+                updateTurnTask()
             }
         }
     }
@@ -79,6 +89,24 @@ public final class QualityCharacterEngine {
             side.externalGazeTarget = storedExternalGazeTarget
         }
     }
+    /// Camera face performance forwarded to both source views. In automatic
+    /// mode its pose also steers the Quality view selection, so the final yaw
+    /// override does not erase the tracking layer's intent.
+    public var faceTrackingInput: FaceTrackingInput? {
+        get { storedFaceTrackingInput }
+        set {
+            storedFaceTrackingInput = newValue
+            front.faceTrackingInput = newValue
+            side.faceTrackingInput = newValue
+        }
+    }
+    public var faceTrackingBlend: Float {
+        get { front.faceTrackingBlend }
+        set {
+            front.faceTrackingBlend = newValue
+            side.faceTrackingBlend = newValue
+        }
+    }
     public var onTap: (() -> Void)? {
         didSet { wireTapHandlers() }
     }
@@ -87,10 +115,9 @@ public final class QualityCharacterEngine {
     private var storedViewTurn: Float = 0
     private var storedViewPitch: Float = 0
     private var storedExternalGazeTarget: SIMD2<Float>?
+    private var storedFaceTrackingInput: FaceTrackingInput?
     private var turnModel = QualityTurnModel()
-    /// `nonisolated(unsafe)`: only written on MainActor; read once in deinit
-    /// after all MainActor work has ceased, so the access cannot race.
-    private nonisolated(unsafe) var turnTimer: Timer?
+    private var turnTask: Task<Void, Never>?
     private static let turnTickInterval: TimeInterval = 1.0 / 30.0
 
     public init(
@@ -100,14 +127,15 @@ public final class QualityCharacterEngine {
         self.archive = archive
         self.front = CharacterEngine(avatar: try archive.front.makeAvatar(), configuration: configuration)
         self.side = CharacterEngine(avatar: try archive.side.makeAvatar(), configuration: configuration)
+        self.turnModel.poseLimits = self.front.avatar.rig.validatedPoseLimits
         self.hybrid3DEnabled = archive.preferredPresentationMode == .threeD
         wireTapHandlers()
         updateViews()
-        updateTurnTimer()
+        updateTurnTask()
     }
 
     deinit {
-        turnTimer?.invalidate()
+        turnTask?.cancel()
     }
 
     public convenience init(
@@ -121,7 +149,8 @@ public final class QualityCharacterEngine {
         if hybrid3DEnabled {
             return QualityHybridTurnModel.profileBlend(
                 viewTurn: viewTurn,
-                sideDirection: archive.sideDirection
+                sideDirection: archive.sideDirection,
+                validatedPoseLimits: front.avatar.rig.validatedPoseLimits
             )
         }
         let direction: Float = archive.sideDirection == .right ? 1 : -1
@@ -139,6 +168,20 @@ public final class QualityCharacterEngine {
         containers.add(container)
         container.update(blend: sideBlend)
         return container
+    }
+
+    /// Current live-view activity. Sampling `totalRenderedFrames` twice gives
+    /// actual renderer submissions per second without adding work per frame.
+    public func renderActivitySnapshot() -> QualityRenderActivitySnapshot {
+        containers.allObjects.reduce(
+            QualityRenderActivitySnapshot(activeRendererCount: 0, totalRenderedFrames: 0)
+        ) { total, container in
+            let sample = container.renderActivitySnapshot()
+            return QualityRenderActivitySnapshot(
+                activeRendererCount: total.activeRendererCount + sample.activeRendererCount,
+                totalRenderedFrames: total.totalRenderedFrames &+ sample.totalRenderedFrames
+            )
+        }
     }
 
     public func pushSpeechSamples(_ samples: [Float], sampleRate: Double) {
@@ -172,33 +215,58 @@ public final class QualityCharacterEngine {
 
     // MARK: - Automatic turning
 
-    private func updateTurnTimer() {
-        turnTimer?.invalidate()
-        turnTimer = nil
+    private func updateTurnTask() {
+        turnTask?.cancel()
+        turnTask = nil
         guard automaticTurn else { return }
-        let timer = Timer(timeInterval: Self.turnTickInterval, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            MainActor.assumeIsolated {
-                self.tickAutomaticTurn()
+        turnTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(
+                        nanoseconds: UInt64(Self.turnTickInterval * 1_000_000_000)
+                    )
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                // Optional chaining keeps the strong reference scoped to this
+                // statement rather than across the next suspension point.
+                self?.tickAutomaticTurn()
             }
         }
-        // .common so turning keeps working while menus/scrolling run the loop
-        // in a non-default mode.
-        RunLoop.main.add(timer, forMode: .common)
-        turnTimer = timer
     }
 
     private func tickAutomaticTurn() {
         // Both views track the pointer (hidden one included), so take whichever
         // engine currently sees a target; external targets are mirrored to both.
         let gaze = front.currentGazeTarget ?? side.currentGazeTarget
+        let trackingWeight = Self.trackingWeight(
+            input: storedFaceTrackingInput,
+            blend: faceTrackingBlend
+        )
+        let poseTurn = storedFaceTrackingInput.flatMap {
+            Self.normalizedTrackingAngle($0.yawDegrees, fullAt: 18)
+        }
+        let posePitch = storedFaceTrackingInput.flatMap {
+            Self.normalizedTrackingAngle($0.pitchDegrees, fullAt: 12)
+        }
+        let gazeX = Self.mixedTrackingTarget(
+            gaze: gaze?.x,
+            pose: poseTurn,
+            weight: trackingWeight
+        )
+        let gazeY = Self.mixedTrackingTarget(
+            gaze: gaze?.y,
+            pose: posePitch,
+            weight: trackingWeight
+        )
         let turn = turnModel.step(
-            gazeX: gaze?.x,
+            gazeX: gazeX,
             sideDirection: archive.sideDirection,
             deltaTime: Float(Self.turnTickInterval)
         )
         let pitch = turnModel.stepPitch(
-            gazeY: gaze?.y,
+            gazeY: gazeY,
             deltaTime: Float(Self.turnTickInterval)
         )
         if abs(turn - viewTurn) > 0.0005 {
@@ -209,13 +277,39 @@ public final class QualityCharacterEngine {
         }
     }
 
+    private static func trackingWeight(input: FaceTrackingInput?, blend: Float) -> Float {
+        guard let input, input.confidence.isFinite, blend.isFinite else {
+            return 0
+        }
+        return min(max(input.confidence, 0), 1) * min(max(blend, 0), 1)
+    }
+
+    private static func normalizedTrackingAngle(_ angle: Float, fullAt: Float) -> Float? {
+        guard angle.isFinite, fullAt > 0 else {
+            return nil
+        }
+        return min(max(angle / fullAt, -1), 1)
+    }
+
+    private static func mixedTrackingTarget(
+        gaze: Float?,
+        pose: Float?,
+        weight: Float
+    ) -> Float? {
+        let finiteGaze = gaze.flatMap { $0.isFinite ? min(max($0, -1), 1) : nil }
+        guard let pose, weight > 0 else {
+            return finiteGaze
+        }
+        return min(max((finiteGaze ?? 0) * (1 - weight) + pose * weight, -1), 1)
+    }
+
     private func updateViews() {
         // The depth rig owns the shared supported yaw range. Beyond 0.35
         // progress it stays at the limit while the supported profile image
         // fades in. Archive-build underpaint uses this same limit.
         if hybrid3DEnabled {
-            front.viewAngleXOverride = min(max(viewTurn / 0.35, -1), 1)
-                * SupportedHeadPose.maximumYawDegrees
+            let requestedYaw = viewTurn / 0.35 * SupportedHeadPose.maximumYawDegrees
+            front.viewAngleXOverride = front.avatar.rig.validatedPoseLimits.clampedYaw(requestedYaw)
             // Only the frontal archive has reconstructed depth. Attenuating
             // pitch as the profile fades in keeps its static neck registration
             // intact instead of feeding the same angle into a mismatched v1
@@ -225,12 +319,18 @@ public final class QualityCharacterEngine {
             // plate now participates in pitch. Larger angles expose crown and
             // chin surfaces that neither input image contains and reintroduce
             // a compressed-cardboard appearance.
-            front.viewAngleYOverride = viewPitch
-                * SupportedHeadPose.maximumPitchDegrees
-                * pitchAvailability
+            let limits = front.avatar.rig.validatedPoseLimits
+            let requestedPitch = viewPitch >= 0
+                ? viewPitch * limits.maximumPitchDegrees
+                : -abs(viewPitch) * abs(limits.minimumPitchDegrees)
+            front.viewAngleYOverride = requestedPitch * pitchAvailability
             // Suppress the profile engine's own gaze pitch while keeping its
             // idle and transient (e.g. sneeze) contributions.
             side.viewAngleYOverride = 0
+            // The profile image is a target view, not another independently
+            // yawing camera. Leaving its legacy perspectiveShift active drove
+            // it a second time from the same gaze used by `viewTurn`.
+            side.viewAngleXOverride = 0
         } else {
             // v2 uses real rotate3D, so classic 2D mode holds it frontal.
             // Legacy v1 archives retain their motion-generated angleX and
@@ -238,6 +338,7 @@ public final class QualityCharacterEngine {
             front.viewAngleXOverride = front.avatar.rig.formatVersion >= 2 ? 0 : nil
             front.viewAngleYOverride = nil
             side.viewAngleYOverride = nil
+            side.viewAngleXOverride = 0
         }
         let blend = sideBlend
         for container in containers.allObjects {
@@ -292,9 +393,41 @@ private final class QualityAvatarContainerView: NSView {
 
     func update(blend: Float) {
         let clamped = CGFloat(min(max(blend, 0), 1))
+        // Resume before making a view visible; pause only when its alpha is
+        // effectively zero. During the transition both views remain live.
+        setRenderingEnabled(clamped < 0.999, in: frontView)
+        setRenderingEnabled(clamped > 0.001, in: sideView)
         frontView.alphaValue = 1 - clamped
         sideView.alphaValue = clamped
         needsLayout = true
+    }
+
+    private func setRenderingEnabled(_ enabled: Bool, in view: NSView) {
+        if let metalView = view as? AvatarMetalView {
+            metalView.isRenderingEnabled = enabled
+        }
+        for child in view.subviews {
+            setRenderingEnabled(enabled, in: child)
+        }
+    }
+
+    func renderActivitySnapshot() -> QualityRenderActivitySnapshot {
+        let views = metalViews(in: self)
+        return QualityRenderActivitySnapshot(
+            activeRendererCount: views.filter { $0.isRenderingEnabled && !$0.isPaused }.count,
+            totalRenderedFrames: views.reduce(0) { $0 &+ $1.renderedFrameCount }
+        )
+    }
+
+    private func metalViews(in view: NSView) -> [AvatarMetalView] {
+        var result: [AvatarMetalView] = []
+        if let metalView = view as? AvatarMetalView {
+            result.append(metalView)
+        }
+        for child in view.subviews {
+            result.append(contentsOf: metalViews(in: child))
+        }
+        return result
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {

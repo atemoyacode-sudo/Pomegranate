@@ -11,6 +11,8 @@ import SwiftUI
 struct QualityArilsPetView: View {
     let archiveData: Data
     let voice: PetVoiceConversation
+    let trilobite: TrilobiteEngine?
+    let isWindowVisible: Bool
     let onTap: () -> Void
 
     @State private var engine: QualityCharacterEngine?
@@ -40,13 +42,28 @@ struct QualityArilsPetView: View {
                 loadFailed = true
             }
         }
-        .onReceive(voiceSync) { _ in
-            guard let engine else { return }
-            engine.isSpeaking = voice.isSpeaking
-            if voice.isSpeaking, let level = voice.speechPlaybackEnergy {
-                engine.pushSpeechLevel(Float(level))
+        .background {
+            if isWindowVisible {
+                Color.clear
+                    .onReceive(voiceSync) { _ in
+                        synchronizeEngine()
+                    }
             }
-            engine.energy = voice.isActive ? 0.72 : 0.5
+        }
+    }
+
+    private func synchronizeEngine() {
+        guard let engine else { return }
+        engine.isSpeaking = voice.isSpeaking
+        if voice.isSpeaking, let level = voice.speechPlaybackEnergy {
+            engine.pushSpeechLevel(Float(level))
+        }
+        engine.energy = voice.isActive ? 0.72 : 0.5
+        if let trilobite {
+            TrilobiteArilsFaceBridge.apply(trilobite.snapshot, to: engine)
+        } else {
+            engine.externalGazeTarget = nil
+            engine.faceTrackingInput = nil
         }
     }
 }

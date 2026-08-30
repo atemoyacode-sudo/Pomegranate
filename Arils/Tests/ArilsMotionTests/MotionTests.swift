@@ -76,6 +76,72 @@ private func run(
     }
 }
 
+// MARK: - Face tracking
+
+@Test func faceTrackingCalibrationIsAdditiveAndConfidenceWeighted() {
+    let input = FaceTrackingInput(
+        yawDegrees: 20,
+        pitchDegrees: -10,
+        rollDegrees: 8,
+        leftEyeAspectRatio: 0.08,
+        rightEyeAspectRatio: 0.34,
+        mouthAspectRatio: 0.62,
+        confidence: 0.5
+    )
+    let bias = FaceTrackingLayer.bias(for: input, blend: 0.8)
+    #expect(bias.yawDegrees > 4)
+    #expect(bias.pitchDegrees < 0)
+    #expect(bias.rollDegrees > 0)
+    #expect(bias.leftEyeOpen < 0)
+    #expect(bias.rightEyeOpen > 0)
+    #expect(bias.mouthOpen > 0)
+    #expect(FaceTrackingLayer.bias(for: input, blend: 0) == .zero)
+}
+
+@Test func faceTrackingLayerBiasesAuthoredMotionWithoutTakingItOver() {
+    let tracked = makeController(seed: 42)
+    let baseline = makeController(seed: 42)
+    let sample = FaceTrackingInput(
+        yawDegrees: 18,
+        pitchDegrees: 10,
+        rollDegrees: -8,
+        leftEyeAspectRatio: 0.08,
+        rightEyeAspectRatio: 0.08,
+        mouthAspectRatio: 0.65,
+        confidence: 1
+    )
+    var trackedFrame: [ParameterID: Float] = [:]
+    var baselineFrame: [ParameterID: Float] = [:]
+    var time = 0.0
+    while time < 1 {
+        trackedFrame = tracked.update(
+            at: time,
+            inputs: MotionInputs(
+                isSpeaking: true,
+                lipSync: LipSyncFrame(open: 0.2, form: 0),
+                faceTracking: sample,
+                faceTrackingBlend: 0.7
+            )
+        )
+        baselineFrame = baseline.update(
+            at: time,
+            inputs: MotionInputs(
+                isSpeaking: true,
+                lipSync: LipSyncFrame(open: 0.2, form: 0)
+            )
+        )
+        time += 1.0 / 60.0
+    }
+
+    #expect(trackedFrame[.angleX]! > baselineFrame[.angleX]!)
+    #expect(trackedFrame[.angleY]! > baselineFrame[.angleY]!)
+    #expect(trackedFrame[.angleZ]! < baselineFrame[.angleZ]!)
+    #expect(trackedFrame[.eyeLeftOpen]! < baselineFrame[.eyeLeftOpen]!)
+    // LipSync still owns the 0.2 base; tracking only adds a bounded opening.
+    #expect(trackedFrame[.mouthOpen]! > baselineFrame[.mouthOpen]!)
+    #expect(trackedFrame[.mouthOpen]! < 0.75)
+}
+
 // MARK: - Breathing & idle
 
 @Test func breathingCyclesOverTime() {
@@ -140,6 +206,32 @@ private func run(
     // ...but they get there (and mostly stay, aversion aside).
     let laterX = frames.suffix(60).compactMap { $0[.eyeBallX] }
     #expect(laterX.max()! > 0.45)
+}
+
+@Test func gazeSaccadeResponseIsStableAcrossFrameRates() {
+    func eyePosition(fps: Int, after seconds: Double) -> Float {
+        let gaze = GazeLayer(seed: 7)
+        var values = ParameterValues(descriptors: StandardParameters.all)
+        let frameCount = Int((seconds * Double(fps)).rounded())
+        for frame in 0...frameCount {
+            values.clear()
+            gaze.update(
+                context: MotionContext(
+                    time: Double(frame) / Double(fps),
+                    deltaTime: frame == 0 ? 0 : 1 / Float(fps),
+                    inputs: MotionInputs(pointer: SIMD2(0.8, 0.1))
+                ),
+                values: &values
+            )
+        }
+        return values.resolved()[.eyeBallX] ?? 0
+    }
+
+    let at60Hz = eyePosition(fps: 60, after: 0.1)
+    let at120Hz = eyePosition(fps: 120, after: 0.1)
+    let at240Hz = eyePosition(fps: 240, after: 0.1)
+    #expect(abs(at60Hz - at120Hz) < 0.06)
+    #expect(abs(at60Hz - at240Hz) < 0.06)
 }
 
 @Test func gazeReturnsTowardRestWhenPointerLeaves() {
@@ -213,6 +305,28 @@ private func run(
 
     let released = run(controller, seconds: 4, from: 2.5)
     #expect(abs(released.suffix(5).compactMap { $0[.touchSquash] }.last!) < 0.1)
+}
+
+@Test func nonFinitePettingInputDoesNotPoisonLaterMotion() {
+    let controller = makeController()
+    _ = run(controller, seconds: 1, inputs: { _ in
+        MotionInputs(petting: PettingInput(
+            position: SIMD2(0.4, 0.8),
+            velocity: SIMD2(2, 0)
+        ))
+    })
+    let invalid = controller.update(
+        at: 1,
+        inputs: MotionInputs(petting: PettingInput(
+            position: SIMD2(.nan, 0.8),
+            velocity: SIMD2(.infinity, 0)
+        ))
+    )
+    let recovered = run(controller, seconds: 2, from: 1 + 1.0 / 60.0)
+
+    #expect(invalid.values.allSatisfy { $0.isFinite })
+    #expect(recovered.allSatisfy { frame in frame.values.allSatisfy { $0.isFinite } })
+    #expect(abs(recovered.last?[.touchSquash] ?? 1) < 0.1)
 }
 
 @Test func pettingStirsHairPhysics() {

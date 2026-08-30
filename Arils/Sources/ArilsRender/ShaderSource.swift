@@ -28,6 +28,9 @@ enum ShaderSource {
         float cameraDistance;
         float depthRange;
         float zBias;
+        float minimumCameraDenominator;
+        float opaqueAlphaThreshold;
+        float minimumVisibleAlpha;
     };
 
     struct ArilsVaryings {
@@ -42,7 +45,10 @@ enum ShaderSource {
     ) {
         ArilsVertex packed = vertices[vertexID];
         ArilsVaryings out;
-        float perspective = uniforms.cameraDistance / max(1.0, uniforms.cameraDistance - packed.position.z);
+        float perspective = uniforms.cameraDistance / max(
+            uniforms.minimumCameraDenominator,
+            uniforms.cameraDistance - packed.position.z
+        );
         float2 center = float2(-uniforms.offset.x / uniforms.scale.x, -uniforms.offset.y / uniforms.scale.y);
         float2 projected = center + (packed.position.xy - center) * perspective;
         float depth = clamp(0.5 - packed.position.z / uniforms.depthRange - uniforms.zBias, 0.0, 1.0);
@@ -82,7 +88,7 @@ enum ShaderSource {
             t_address::clamp_to_zero
         );
         float4 color = layerTexture.sample(s, in.uv) * uniforms.opacity;
-        if (color.a < 0.5) discard_fragment();
+        if (color.a < uniforms.opaqueAlphaThreshold) discard_fragment();
         return color;
     }
 
@@ -97,7 +103,9 @@ enum ShaderSource {
             t_address::clamp_to_zero
         );
         float4 color = layerTexture.sample(s, in.uv) * uniforms.opacity;
-        if (color.a <= 0.001 || color.a >= 0.5) discard_fragment();
+        if (color.a <= uniforms.minimumVisibleAlpha || color.a >= uniforms.opaqueAlphaThreshold) {
+            discard_fragment();
+        }
         return color;
     }
     """

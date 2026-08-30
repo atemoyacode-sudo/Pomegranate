@@ -19,9 +19,9 @@ public protocol AvatarRendering: AnyObject {
     )
 }
 
-/// Metal mesh renderer: one dynamic vertex buffer per part, deformed on the
-/// CPU each frame (a few hundred vertices — microseconds), drawn back-to-front
-/// with premultiplied alpha.
+/// Metal mesh renderer: a ring of dynamic vertex buffers per part, deformed on
+/// the CPU each frame (a few hundred vertices — microseconds), drawn
+/// back-to-front with premultiplied alpha.
 ///
 /// The GPU never sees motion state; it just draws whatever geometry the
 /// `DeformationEvaluator` produced, which keeps the whole visual result
@@ -36,7 +36,7 @@ public final class MetalAvatarRenderer: AvatarRendering {
 
     private struct PartResources {
         let partID: String
-        let vertexBuffer: MTLBuffer
+        let vertexBuffers: [MTLBuffer]
         let indexBuffer: MTLBuffer
         let indexCount: Int
         let vertexCount: Int
@@ -55,7 +55,11 @@ public final class MetalAvatarRenderer: AvatarRendering {
     private let evaluator: DeformationEvaluator3D
     private var parts: [PartResources] = []
     private let imageSize: SIMD2<Float>
+    private let projection: RenderProjectionContract
     private let usesDepth: Bool
+    private static let maximumFramesInFlight = 3
+    private let inFlightSemaphore = DispatchSemaphore(value: maximumFramesInFlight)
+    private var frameIndex = 0
 
     public init(device: MTLDevice, avatar: RiggedAvatar, colorPixelFormat: MTLPixelFormat) throws {
         self.device = device
@@ -65,6 +69,10 @@ public final class MetalAvatarRenderer: AvatarRendering {
         self.commandQueue = queue
         self.evaluator = DeformationEvaluator3D(rig: avatar.rig)
         self.imageSize = SIMD2(Float(avatar.rig.imageWidth), Float(avatar.rig.imageHeight))
+        self.projection = RenderProjectionContract(
+            imageWidth: avatar.rig.imageWidth,
+            imageHeight: avatar.rig.imageHeight
+        )
         self.usesDepth = avatar.rig.parts.contains { $0.mesh.depths.contains { abs($0) > 0.0001 } }
 
         let library: MTLLibrary
@@ -120,11 +128,21 @@ public final class MetalAvatarRenderer: AvatarRendering {
             }
 
             let vertexCount = part.mesh.vertexCount
-            guard vertexCount > 0,
-                  let vertexBuffer = device.makeBuffer(
-                    length: vertexCount * MemoryLayout<GPUVertex>.stride,
-                      options: .storageModeShared
-                  ),
+            var vertexBuffers: [MTLBuffer] = []
+            if vertexCount > 0 {
+                vertexBuffers.reserveCapacity(Self.maximumFramesInFlight)
+                for _ in 0..<Self.maximumFramesInFlight {
+                    guard let buffer = device.makeBuffer(
+                        length: vertexCount * MemoryLayout<GPUVertex>.stride,
+                        options: .storageModeShared
+                    ) else {
+                        vertexBuffers.removeAll()
+                        break
+                    }
+                    vertexBuffers.append(buffer)
+                }
+            }
+            guard vertexBuffers.count == Self.maximumFramesInFlight,
                   let indexBuffer = device.makeBuffer(
                       bytes: part.mesh.indices,
                       length: part.mesh.indices.count * MemoryLayout<UInt32>.stride,
@@ -134,7 +152,7 @@ public final class MetalAvatarRenderer: AvatarRendering {
             }
             parts.append(PartResources(
                 partID: part.id,
-                vertexBuffer: vertexBuffer,
+                vertexBuffers: vertexBuffers,
                 indexBuffer: indexBuffer,
                 indexCount: part.mesh.indices.count,
                 vertexCount: vertexCount,
@@ -184,6 +202,9 @@ public final class MetalAvatarRenderer: AvatarRendering {
         var cameraDistance: Float
         var depthRange: Float
         var zBias: Float
+        var minimumCameraDenominator: Float
+        var opaqueAlphaThreshold: Float
+        var minimumVisibleAlpha: Float
     }
 
     public func draw(
@@ -196,13 +217,22 @@ public final class MetalAvatarRenderer: AvatarRendering {
               imageSize.x > 0, imageSize.y > 0 else { return }
 
         let deformed = evaluator.evaluate(parameters: parameters)
+        inFlightSemaphore.wait()
+        let bufferIndex = frameIndex
+        frameIndex = (frameIndex + 1) % Self.maximumFramesInFlight
+        var submitted = false
+        defer {
+            if !submitted {
+                inFlightSemaphore.signal()
+            }
+        }
 
         // Upload deformed geometry.
         for part in parts {
             guard let vertices = deformed[part.partID], vertices.count == part.vertexCount else {
                 continue
             }
-            let destination = part.vertexBuffer.contents()
+            let destination = part.vertexBuffers[bufferIndex].contents()
                 .assumingMemoryBound(to: GPUVertex.self)
             for index in 0..<part.vertexCount {
                 destination[index] = GPUVertex(
@@ -212,22 +242,16 @@ public final class MetalAvatarRenderer: AvatarRendering {
             }
         }
 
-        // Aspect-fit the image into the drawable, centered, y flipped to NDC.
-        let drawableW = Float(drawableSize.width)
-        let drawableH = Float(drawableSize.height)
-        let fit = min(drawableW / imageSize.x, drawableH / imageSize.y)
-        let ndcScale = SIMD2(2 * fit / drawableW, -2 * fit / drawableH)
-        let ndcOffset = SIMD2(
-            -imageSize.x / 2 * ndcScale.x,
-            -imageSize.y / 2 * ndcScale.y
+        // Aspect-fit the image into the drawable using the same projection
+        // contract as the CPU build-time validator.
+        let aspectFit = projection.aspectFit(
+            drawableSize: SIMD2(Float(drawableSize.width), Float(drawableSize.height))
         )
 
         guard let commandBuffer = commandQueue.makeCommandBuffer(),
               let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
             return
         }
-        let cameraDistance = imageSize.y * 6.35 // approximately a 9-degree vertical FOV
-        let depthRange = max(imageSize.x, imageSize.y) * 4
         // Draw-order bias in depth units. Its job is to let the intended
         // layer order (body < head < mouth < eyes) win wherever two parts
         // sample nearly the same surface. The body's coarse grid and the
@@ -238,16 +262,26 @@ public final class MetalAvatarRenderer: AvatarRendering {
         // against the body's collar fill and vanishes into a dark seam line.
         // Occlusion *within* a part (nose vs cheek during a turn) uses one
         // shared bias and is unaffected.
-        let drawOrderBiasStep: Float = 0.008
-        func draw(_ part: PartResources, pipeline: MTLRenderPipelineState, depth: MTLDepthStencilState) {
+        func draw(
+            _ part: PartResources,
+            drawOrderIndex: Int,
+            pipeline: MTLRenderPipelineState,
+            depth: MTLDepthStencilState
+        ) {
             var uniforms = Uniforms(
-                scale: ndcScale, offset: ndcOffset, opacity: part.opacity,
-                cameraDistance: cameraDistance, depthRange: depthRange,
-                zBias: Float(parts.firstIndex { $0.partID == part.partID } ?? 0) * drawOrderBiasStep
+                scale: aspectFit.scale,
+                offset: aspectFit.offset,
+                opacity: part.opacity,
+                cameraDistance: projection.cameraDistance,
+                depthRange: projection.depthRange,
+                zBias: projection.zBias(forDrawOrderIndex: drawOrderIndex),
+                minimumCameraDenominator: RenderProjectionContract.minimumCameraDenominator,
+                opaqueAlphaThreshold: RenderProjectionContract.opaqueAlphaThreshold,
+                minimumVisibleAlpha: RenderProjectionContract.minimumVisibleAlpha
             )
             encoder.setRenderPipelineState(pipeline)
             encoder.setDepthStencilState(depth)
-            encoder.setVertexBuffer(part.vertexBuffer, offset: 0, index: 0)
+            encoder.setVertexBuffer(part.vertexBuffers[bufferIndex], offset: 0, index: 0)
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
             encoder.setFragmentTexture(part.texture, index: 0)
@@ -262,13 +296,39 @@ public final class MetalAvatarRenderer: AvatarRendering {
         // Legacy flat rigs retain their exact painter-order blend. Depth rigs
         // use cutout+feather so transparent texels never occlude lower layers.
         if usesDepth {
-            for part in parts { draw(part, pipeline: opaquePipelineState, depth: opaqueDepthState) }
-            for part in parts { draw(part, pipeline: featherPipelineState, depth: featherDepthState) }
+            for (index, part) in parts.enumerated() {
+                draw(
+                    part,
+                    drawOrderIndex: index,
+                    pipeline: opaquePipelineState,
+                    depth: opaqueDepthState
+                )
+            }
+            for (index, part) in parts.enumerated() {
+                draw(
+                    part,
+                    drawOrderIndex: index,
+                    pipeline: featherPipelineState,
+                    depth: featherDepthState
+                )
+            }
         } else {
-            for part in parts { draw(part, pipeline: legacyPipelineState, depth: featherDepthState) }
+            for (index, part) in parts.enumerated() {
+                draw(
+                    part,
+                    drawOrderIndex: index,
+                    pipeline: legacyPipelineState,
+                    depth: featherDepthState
+                )
+            }
         }
         encoder.endEncoding()
         commandBuffer.present(drawable)
+        let semaphore = inFlightSemaphore
+        commandBuffer.addCompletedHandler { _ in
+            semaphore.signal()
+        }
+        submitted = true
         commandBuffer.commit()
     }
 }

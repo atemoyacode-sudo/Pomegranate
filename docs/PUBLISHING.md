@@ -1,4 +1,4 @@
-# Publishing Pomegranate v1.1 Beta 1
+# Publishing Pomegranate v1.1
 
 This checklist is for publishing Pomegranate on GitHub.
 
@@ -14,6 +14,8 @@ This checklist is for publishing Pomegranate on GitHub.
 Run these from the repository root before the first commit:
 
 ```sh
+./ScreenshotAnswer/scripts/check-public-safety.sh
+
 rg -n --hidden --glob '!**/.git/**' --glob '!**/.pomegranate-tts/**' --glob '!**/*.png' --glob '!**/*.xcuserstate' '(API[_-]?K[E]Y|S[E]CRET|T[O]KEN|P[A]SSWORD|sk-[A-Za-z0-9_-]+|ghp_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|/(Users|home)/|YOUR_LOCAL_USERNAME|DEVELOPMENT_TEAM = [A-Z0-9]+)'
 ```
 
@@ -40,11 +42,14 @@ Review `git status` carefully. Files that should not be staged include:
 - `*.xcuserstate`
 - `__pycache__/`
 - `*.pyc`
+- `ScreenshotAnswer/Support/Signing.local`
+- `ScreenshotAnswer/dist/`
+- signing files such as `*.p12`, `*.cer`, `*.p8`, `*.pem`, and `*.key`
 
 Then commit:
 
 ```sh
-git commit -m "Release Pomegranate v1.1 Beta 1"
+git commit -m "Release Pomegranate v1.1"
 ```
 
 ## 4. GitHub Repository
@@ -58,20 +63,19 @@ Recommended settings for a public release:
 - `.gitignore`: do not auto-generate if you are pushing this existing `.gitignore`.
 - License: choose intentionally.
 
-Push:
+Push the release branch:
 
 ```sh
-git branch -M main
-git remote add origin git@github.com:YOUR_ACCOUNT/YOUR_REPOSITORY.git
-git push -u origin main
+git switch -c Pomegranate-release-v1.1
+git push -u origin Pomegranate-release-v1.1
 ```
 
 ## 5. GitHub Release
 
 After pushing, create a GitHub release:
 
-- Tag: `v1.1.0-beta.1`
-- Title: `Pomegranate v1.1 Beta 1`
+- Tag: `v1.1.0`
+- Title: `Pomegranate v1.1`
 - Notes: mention that this is a research-oriented macOS SwiftUI application.
 - Attach binaries only if you have intentionally built, signed, and checked them.
 
@@ -80,6 +84,7 @@ After pushing, create a GitHub release:
 - Build succeeds locally.
 - Unit tests pass or known failures are written in the release notes.
 - No personal Apple Team ID is in `project.pbxproj`.
+- `./ScreenshotAnswer/scripts/check-public-safety.sh` passes.
 - No personal author comments remain in source files.
 - No local virtual environment or generated caches are included.
 - README accurately says this is a prototype.

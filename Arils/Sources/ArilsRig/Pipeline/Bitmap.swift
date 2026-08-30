@@ -233,6 +233,21 @@ public struct FloatPlane: Sendable {
         return top + (bottom - top) * fy
     }
 
+    /// Bilinearly resamples this plane to an explicit pixel size.
+    public func resized(width: Int, height: Int) -> FloatPlane {
+        guard width > 0, height > 0 else { return FloatPlane(width: 0, height: 0) }
+        guard self.width != width || self.height != height else { return self }
+        var result = FloatPlane(width: width, height: height)
+        for y in 0..<height {
+            let v = height > 1 ? Float(y) / Float(height - 1) : 0
+            for x in 0..<width {
+                let u = width > 1 ? Float(x) / Float(width - 1) : 0
+                result[x, y] = sample(u: u, v: v)
+            }
+        }
+        return result
+    }
+
     /// Gradient magnitude via central differences — cheap edge energy.
     public func gradientMagnitude() -> FloatPlane {
         var result = FloatPlane(width: width, height: height)

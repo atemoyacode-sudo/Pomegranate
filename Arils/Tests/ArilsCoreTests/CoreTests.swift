@@ -128,6 +128,26 @@ import Testing
     }
 }
 
+@Test func renderProjectionContractMatchesImageSpacePerspectiveAndAspectFit() {
+    let contract = RenderProjectionContract(imageWidth: 200, imageHeight: 100)
+    #expect(contract.center == SIMD2<Float>(100, 50))
+    #expect(abs(contract.cameraDistance - 635) < 0.000_1)
+    #expect(abs(contract.depthRange - 800) < 0.000_1)
+
+    let vertex = SIMD3<Float>(150, 50, 100)
+    let projected = contract.project(vertex, zBias: contract.zBias(forDrawOrderIndex: 2))
+    let expectedPerspective: Float = 635 / 535
+    #expect(abs(projected.x - (100 + 50 * expectedPerspective)) < 0.000_1)
+    #expect(abs(projected.y - 50) < 0.000_1)
+    #expect(abs(projected.z - (0.5 - 100 / 800 - 0.016)) < 0.000_1)
+
+    let fit = contract.aspectFit(drawableSize: SIMD2<Float>(400, 400))
+    #expect(abs(fit.scale.x - 0.01) < 0.000_1)
+    #expect(abs(fit.scale.y + 0.01) < 0.000_1)
+    #expect(abs(fit.offset.x + 1) < 0.000_1)
+    #expect(abs(fit.offset.y - 0.5) < 0.000_1)
+}
+
 // MARK: - Parameters
 
 @Test func parameterValuesResolveDefaults() {
@@ -149,6 +169,21 @@ import Testing
     values.override(.eyeLeftOpen, 0.5)
     values.add(.eyeLeftOpen, -0.2)
     #expect(abs(values.resolved()[.eyeLeftOpen]! - 0.3) < 0.0001)
+}
+
+@Test func parameterValuesIgnoreNonFiniteContributions() {
+    var values = ParameterValues(descriptors: StandardParameters.all)
+    values.add(.angleX, .nan)
+    values.add(.angleY, .infinity)
+    values.override(.mouthOpen, -.infinity)
+    values.add(ParameterID(rawValue: "custom.tail"), .nan)
+
+    let resolved = values.resolved()
+    #expect(resolved[.angleX] == 0)
+    #expect(resolved[.angleY] == 0)
+    #expect(resolved[.mouthOpen] == 0)
+    #expect(resolved[ParameterID(rawValue: "custom.tail")] == nil)
+    #expect(resolved.values.allSatisfy { $0.isFinite })
 }
 
 @Test func unknownParametersPassThrough() {

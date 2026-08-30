@@ -8,12 +8,25 @@ public enum QualityHybridTurnModel {
         viewTurn: Float,
         sideDirection: QualitySideDirection,
         threeDLimit: Float = 0.35,
-        fullProfileAt: Float = 0.85
+        fullProfileAt: Float = 0.85,
+        validatedPoseLimits: ValidatedPoseLimits = .legacyDefault
     ) -> Float {
         let direction: Float = sideDirection == .right ? 1 : -1
         let supported = max(0, viewTurn * direction)
-        guard fullProfileAt > threeDLimit else { return supported >= fullProfileAt ? 1 : 0 }
-        let t = min(max((supported - threeDLimit) / (fullProfileAt - threeDLimit), 0), 1)
+        let supportedYaw = validatedPoseLimits.yawMagnitude(positive: direction > 0)
+        let validatedThreeDLimit = threeDLimit
+            * supportedYaw / max(0.0001, SupportedHeadPose.maximumYawDegrees)
+        guard fullProfileAt > validatedThreeDLimit else {
+            return supported >= fullProfileAt ? 1 : 0
+        }
+        let t = min(
+            max(
+                (supported - validatedThreeDLimit)
+                    / (fullProfileAt - validatedThreeDLimit),
+                0
+            ),
+            1
+        )
         return t * t * (3 - 2 * t)
     }
 }

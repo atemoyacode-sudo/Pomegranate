@@ -4,8 +4,8 @@ import ArilsCore
 
 /// Orchestrates all motion layers into one parameter frame per update call.
 ///
-/// Fixed layer order (breathing → idle sway → blink → gaze → lip sync →
-/// petting → hair physics). All state lives in the layers; the controller just
+/// Fixed layer order (breathing → idle sway → blink → gaze → lip sync → face
+/// tracking bias → petting → hair physics). All state lives in the layers; the controller just
 /// wires shared signals — e.g. it differentiates the resolved head angle to
 /// drive the sway physics, and forwards petting impulses into the hair.
 ///
@@ -36,6 +36,7 @@ public final class MotionController {
     private let blink: BlinkLayer
     private let gaze: GazeLayer
     private let lipSync: LipSyncLayer
+    private let faceTracking: FaceTrackingLayer
     private let petting: PettingLayer
     private let sneeze: SneezeLayer
     private let sway: SwaySimulator
@@ -56,10 +57,11 @@ public final class MotionController {
         self.blink = BlinkLayer(seed: seed)
         self.gaze = GazeLayer(seed: seed)
         self.lipSync = LipSyncLayer(seed: seed)
+        self.faceTracking = FaceTrackingLayer()
         self.petting = PettingLayer()
         self.sneeze = SneezeLayer(seed: seed, averageInterval: configuration.sneezeInterval)
         self.sway = SwaySimulator(channels: configuration.swayChannels, seed: seed)
-        self.layers = [breathing, idleSway, blink, gaze, lipSync, petting, sneeze]
+        self.layers = [breathing, idleSway, blink, gaze, lipSync, faceTracking, petting, sneeze]
         self.values = ParameterValues(descriptors: descriptors)
     }
 

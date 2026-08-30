@@ -51,7 +51,39 @@ enum PomeBrain: String, CaseIterable, Identifiable {
     }
 
     var isImplemented: Bool {
-        self == .onDevice || self == .codex
+        self == .onDevice || self == .codex || self == .claudeCode
+    }
+}
+
+enum PomeAgentApprovalRequest: Identifiable, Equatable, Sendable {
+    case codex(CodexApprovalRequest)
+    case claudeCode(ClaudeCodeApprovalRequest)
+
+    var id: UUID {
+        switch self {
+        case .codex(let request):
+            request.id
+        case .claudeCode(let request):
+            request.id
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .codex(let request):
+            request.title
+        case .claudeCode(let request):
+            request.title
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .codex(let request):
+            request.detail
+        case .claudeCode(let request):
+            request.detail
+        }
     }
 }
 
@@ -60,6 +92,7 @@ struct PomeAgentPreferences: Equatable {
     var selectedBrain: PomeBrain
     var automaticExternalBrain: PomeBrain
     var codexServerURL: String
+    var claudeCodeBridgeURL: String
     var workspacePath: String
 
     func resolvedBrain(for prompt: String) -> PomeBrain {
@@ -104,6 +137,7 @@ enum PomeAgentPreferenceStore {
     private static let selectedBrainKey = "Pomegranate.Agent.SelectedBrain"
     private static let automaticExternalBrainKey = "Pomegranate.Agent.AutomaticExternalBrain"
     private static let codexServerURLKey = "Pomegranate.Agent.CodexServerURL"
+    private static let claudeCodeBridgeURLKey = "Pomegranate.Agent.ClaudeCodeBridgeURL"
     private static let workspacePathKey = "Pomegranate.Agent.WorkspacePath"
 
     static var current: PomeAgentPreferences {
@@ -122,6 +156,8 @@ enum PomeAgentPreferenceStore {
                 automaticExternalBrain: automaticExternalBrain,
                 codexServerURL: defaults.string(forKey: codexServerURLKey)
                     ?? "ws://127.0.0.1:4500",
+                claudeCodeBridgeURL: defaults.string(forKey: claudeCodeBridgeURLKey)
+                    ?? "http://127.0.0.1:4510",
                 workspacePath: defaults.string(forKey: workspacePathKey) ?? ""
             )
         }
@@ -131,6 +167,7 @@ enum PomeAgentPreferenceStore {
             defaults.set(newValue.selectedBrain.rawValue, forKey: selectedBrainKey)
             defaults.set(newValue.automaticExternalBrain.rawValue, forKey: automaticExternalBrainKey)
             defaults.set(newValue.codexServerURL, forKey: codexServerURLKey)
+            defaults.set(newValue.claudeCodeBridgeURL, forKey: claudeCodeBridgeURLKey)
             defaults.set(newValue.workspacePath, forKey: workspacePathKey)
         }
     }

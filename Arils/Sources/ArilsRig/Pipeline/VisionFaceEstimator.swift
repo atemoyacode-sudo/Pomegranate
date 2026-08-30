@@ -14,6 +14,26 @@ public struct VisionFaceEstimator: FaceLayoutEstimating {
         self.minimumObservationConfidence = minimumObservationConfidence
     }
 
+    /// Vision reports the probability that its observation is a face. That is
+    /// not the same thing as the quality of the `FaceLayout` we derive from it:
+    /// the head rectangle is still only an expanded photo-face box and cannot
+    /// see illustration hair or a hidden neck. Compress the accepted Vision
+    /// range onto the same conservative layout-quality scale as the anime
+    /// heuristic so a marginal photo-model hit does not automatically replace
+    /// a stronger illustration result.
+    static func calibratedLayoutConfidence(for observationConfidence: Float) -> Float {
+        let clamped = min(max(observationConfidence, 0), 1)
+        if clamped < 0.7 {
+            return clamped * (0.3 / 0.7)
+        }
+        let normalized = (clamped - 0.7) / 0.3
+        return 0.3 + 0.2 * normalized
+    }
+
+    public func calibratedConfidence(for layout: FaceLayout) -> Float {
+        Self.calibratedLayoutConfidence(for: layout.confidence)
+    }
+
     public func estimateLayout(context: AnalysisContext, subjectMask: FloatPlane) async -> FaceLayout? {
         let request = VNDetectFaceLandmarksRequest()
         let handler = VNImageRequestHandler(cgImage: context.originalImage, options: [:])

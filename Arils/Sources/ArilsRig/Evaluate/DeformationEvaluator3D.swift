@@ -96,7 +96,12 @@ public struct DeformationEvaluator3D: Sendable {
             for owner in ancestry(of: part) {
                 for operation in owner.deformations {
                     guard case let .rotate3D(parameter, axis, pivot, degreesPerUnit) = operation else { continue }
-                    let deviation = (parameters[parameter] ?? defaults[parameter] ?? 0) - (defaults[parameter] ?? 0)
+                    let fallback = defaults[parameter] ?? 0
+                    guard fallback.isFinite,
+                          let value = parameters[parameter],
+                          value.isFinite else { continue }
+                    let deviation = value - fallback
+                    guard deviation.isFinite else { continue }
                     guard deviation != 0 else { continue }
                     let localPivot = transformedPivot(
                         owner: owner,
@@ -142,13 +147,128 @@ public struct DeformationEvaluator3D: Sendable {
                             rotationVertex = vertex
                         }
                         let rotated = localPivot + rotation * (rotationVertex - localPivot)
-                        return vertex + (rotated - rotationVertex) * SupportedHeadPose.rotationParallaxStrength
+                        let strength = SupportedHeadPose.rotationParallaxStrength
+                        var deformed = vertex + (rotated - rotationVertex) * strength
+                        if axis == .y, owner.kind == .head {
+                            // The evaluator blends toward a rotation rather
+                            // than applying it at full strength, so a flat
+                            // point's final horizontal scale is
+                            //
+                            //   f = 1 - strength * (1 - cos(angle)).
+                            //
+                            // Restore only that Z=0 foreshortening component.
+                            // Scaling the complete post-rotation X offset by
+                            // 1/f would also amplify the intended Z-driven
+                            // parallax. This algebraically equivalent form
+                            // leaves `strength * sin(angle) * depth` intact.
+                            let cosine = cos(radians * weight)
+                            let effectiveScale = 1 - strength * (1 - cosine)
+                            let planarOffset = rotationVertex.x - localPivot.x
+                            deformed.x += planarOffset * (1 - effectiveScale)
+                        }
+                        return deformed
                     }
                 }
             }
             result[part.id] = vertices
         }
+        bindFacialFeatureCards(toHeadSurfacesIn: &result, planar: planar)
         return result
+    }
+
+    /// Eye and mouth textures are shallow decals on the visible head surface,
+    /// not independent pieces of face geometry. Rotating their separately
+    /// sampled depths used to let a four-by-four feature mesh disagree with the
+    /// denser head mesh. At combined yaw/pitch, depth interpolation could then
+    /// open a triangular strip through an eye.
+    ///
+    /// Rebind v2 feature cards to the already-evaluated head grid. Their local
+    /// 2D animation (blink, pupil motion, lip motion) is preserved as the
+    /// difference from the planar head surface, while the base XYZ comes from
+    /// exactly the same surface that renders the surrounding face. Legacy flat
+    /// rigs have no head `rotate3D` operation and retain their old behavior.
+    private func bindFacialFeatureCards(
+        toHeadSurfacesIn result: inout [String: [SIMD3<Float>]],
+        planar: [String: [SIMD2<Float>]]
+    ) {
+        for feature in rig.parts where Self.isFacialFeature(feature) {
+            guard let headID = feature.parentID,
+                  let head = partsByID[headID],
+                  head.kind == .head,
+                  head.deformations.contains(where: Self.is3DRotation),
+                  let head3D = result[head.id],
+                  let head2D = planar[head.id],
+                  let feature2D = planar[feature.id],
+                  feature2D.count == feature.mesh.vertexCount,
+                  Self.isSampleableGrid(head.mesh, valueCount: head3D.count),
+                  head2D.count == head3D.count else { continue }
+
+            result[feature.id] = feature.mesh.vertices.indices.map { index in
+                let restPoint = feature.mesh.vertices[index]
+                let surface3D = Self.sampleGrid(
+                    mesh: head.mesh,
+                    rect: head.rect,
+                    values: head3D,
+                    at: restPoint
+                )
+                let surface2D = Self.sampleGrid(
+                    mesh: head.mesh,
+                    rect: head.rect,
+                    values: head2D,
+                    at: restPoint
+                )
+                let localAnimation = feature2D[index] - surface2D
+                return surface3D + SIMD3(localAnimation.x, localAnimation.y, 0)
+            }
+        }
+    }
+
+    private static func isFacialFeature(_ part: AvatarPart) -> Bool {
+        switch part.kind {
+        case .eyeLeft, .eyeRight, .mouth:
+            true
+        case .body, .head, .hairBack, .hairFront, .accessory:
+            false
+        }
+    }
+
+    private static func is3DRotation(_ operation: DeformationOp) -> Bool {
+        if case .rotate3D = operation { return true }
+        return false
+    }
+
+    private static func isSampleableGrid(_ mesh: DeformableMesh, valueCount: Int) -> Bool {
+        mesh.columns > 0
+            && mesh.rows > 0
+            && valueCount == (mesh.columns + 1) * (mesh.rows + 1)
+    }
+
+    private static func sampleGrid<Value: SIMD>(
+        mesh: DeformableMesh,
+        rect: CGRect,
+        values: [Value],
+        at point: SIMD2<Float>
+    ) -> Value where Value.Scalar == Float {
+        let width = Float(max(1, rect.width))
+        let height = Float(max(1, rect.height))
+        let minX = Float(rect.minX)
+        let minY = Float(rect.minY)
+        let gridX = min(max((point.x - minX) / width, 0), 1) * Float(mesh.columns)
+        let gridY = min(max((point.y - minY) / height, 0), 1) * Float(mesh.rows)
+        let column0 = min(mesh.columns - 1, Int(gridX.rounded(.down)))
+        let row0 = min(mesh.rows - 1, Int(gridY.rounded(.down)))
+        let column1 = min(mesh.columns, column0 + 1)
+        let row1 = min(mesh.rows, row0 + 1)
+        let tx = gridX - Float(column0)
+        let ty = gridY - Float(row0)
+        let stride = mesh.columns + 1
+        let topLeft = values[row0 * stride + column0]
+        let topRight = values[row0 * stride + column1]
+        let bottomLeft = values[row1 * stride + column0]
+        let bottomRight = values[row1 * stride + column1]
+        let top = topLeft + (topRight - topLeft) * tx
+        let bottom = bottomLeft + (bottomRight - bottomLeft) * tx
+        return top + (bottom - top) * ty
     }
 
     private func transformedPivot(

@@ -15,20 +15,127 @@ public enum FaceLayoutReviewIssue: String, Sendable, Equatable, CaseIterable {
     case mouthFarFromFaceAxis
 }
 
+/// Selective-prediction gate derived from out-of-fold complete-layout results.
+/// A missing/invalid calibration deliberately means manual review only.
+public struct FaceLayoutApprovalPolicy: Sendable, Equatable {
+    public static let minimumCalibrationSampleCount = 30
+    public static let maximumFalseAcceptRateUpper95: Float = 0.05
+
+    public var minimumConfidence: Float?
+    public var datasetFingerprint: String?
+    public var calibrationSampleCount: Int
+    public var falseAcceptRateUpper95: Float?
+
+    public init(
+        minimumConfidence: Float?,
+        datasetFingerprint: String? = nil,
+        calibrationSampleCount: Int = 0,
+        falseAcceptRateUpper95: Float? = nil
+    ) {
+        self.minimumConfidence = minimumConfidence
+        self.datasetFingerprint = datasetFingerprint
+        self.calibrationSampleCount = max(0, calibrationSampleCount)
+        self.falseAcceptRateUpper95 = falseAcceptRateUpper95
+    }
+
+    public static let manualOnly = FaceLayoutApprovalPolicy(minimumConfidence: nil)
+
+    public var automaticApprovalEnabled: Bool {
+        guard let minimumConfidence,
+              minimumConfidence.isFinite,
+              minimumConfidence >= FaceLayoutReview.minimumAutomaticConfidence,
+              let datasetFingerprint,
+              !datasetFingerprint.isEmpty,
+              calibrationSampleCount >= Self.minimumCalibrationSampleCount,
+              let falseAcceptRateUpper95,
+              falseAcceptRateUpper95.isFinite,
+              falseAcceptRateUpper95 >= 0,
+              falseAcceptRateUpper95 <= Self.maximumFalseAcceptRateUpper95 else {
+            return false
+        }
+        return true
+    }
+
+    /// Constructs an enabled policy only from a sufficiently large calibration
+    /// set whose Wilson upper bound meets the caller's risk ceiling.
+    public static func calibrated(
+        minimumConfidence: Float,
+        datasetFingerprint: String,
+        sampleCount: Int,
+        falseAcceptRateUpper95: Float,
+        minimumSampleCount: Int = Self.minimumCalibrationSampleCount,
+        maximumFalseAcceptRateUpper95: Float = Self.maximumFalseAcceptRateUpper95
+    ) -> FaceLayoutApprovalPolicy {
+        let requiredSampleCount = max(Self.minimumCalibrationSampleCount, minimumSampleCount)
+        let allowedFalseAcceptRate = min(
+            Self.maximumFalseAcceptRateUpper95,
+            maximumFalseAcceptRateUpper95
+        )
+        guard minimumConfidence.isFinite,
+              minimumConfidence >= FaceLayoutReview.minimumAutomaticConfidence,
+              !datasetFingerprint.isEmpty,
+              sampleCount >= requiredSampleCount,
+              falseAcceptRateUpper95.isFinite,
+              falseAcceptRateUpper95 >= 0,
+              falseAcceptRateUpper95 <= allowedFalseAcceptRate else {
+            return .manualOnly
+        }
+        return FaceLayoutApprovalPolicy(
+            minimumConfidence: minimumConfidence,
+            datasetFingerprint: datasetFingerprint,
+            calibrationSampleCount: sampleCount,
+            falseAcceptRateUpper95: falseAcceptRateUpper95
+        )
+    }
+}
+
 /// Geometry validation performed before an estimated layout is turned into a
 /// destructive layer cut. `confidence` combines the estimator's own score with
 /// independent anatomical checks; it is advisory, not a claim of probability.
 public struct FaceLayoutReview: Sendable, Equatable {
+    /// Conservative automatic-use gate. The pilot corpus currently contains
+    /// visually plausible but badly localized Anime estimates around 0.47, so
+    /// values below 0.50 must remain in the manual confirmation path until the
+    /// heuristic confidence is calibrated on a larger held-out set.
+    public static let minimumAutomaticConfidence: Float = 0.50
+
     public var confidence: Float
     public var issues: [FaceLayoutReviewIssue]
+    public var approvalPolicy: FaceLayoutApprovalPolicy
 
-    public init(confidence: Float, issues: [FaceLayoutReviewIssue]) {
+    public init(
+        confidence: Float,
+        issues: [FaceLayoutReviewIssue],
+        approvalPolicy: FaceLayoutApprovalPolicy = .manualOnly
+    ) {
         self.confidence = min(max(confidence, 0), 1)
         self.issues = issues
+        self.approvalPolicy = approvalPolicy
     }
 
     public var requiresReview: Bool {
-        confidence < 0.45 || !issues.isEmpty
+        guard approvalPolicy.automaticApprovalEnabled,
+              let threshold = approvalPolicy.minimumConfidence else { return true }
+        return confidence < max(Self.minimumAutomaticConfidence, threshold) || !issues.isEmpty
+    }
+}
+
+public struct FaceLayoutAlternative: Sendable, Equatable, Identifiable {
+    public var id: String
+    public var sourceLabel: String
+    public var layout: FaceLayout
+    public var review: FaceLayoutReview
+
+    public init(
+        id: String,
+        sourceLabel: String,
+        layout: FaceLayout,
+        review: FaceLayoutReview
+    ) {
+        self.id = id
+        self.sourceLabel = sourceLabel
+        self.layout = layout
+        self.review = review
     }
 }
 
@@ -36,10 +143,22 @@ public struct FaceLayoutReview: Sendable, Equatable {
 public struct FaceLayoutProposal: Sendable, Equatable {
     public var layout: FaceLayout
     public var review: FaceLayoutReview
+    public var sourceID: String
+    public var sourceLabel: String
+    public var alternatives: [FaceLayoutAlternative]
 
-    public init(layout: FaceLayout, review: FaceLayoutReview) {
+    public init(
+        layout: FaceLayout,
+        review: FaceLayoutReview,
+        sourceID: String = "automatic",
+        sourceLabel: String = "Automatic",
+        alternatives: [FaceLayoutAlternative] = []
+    ) {
         self.layout = layout
         self.review = review
+        self.sourceID = sourceID
+        self.sourceLabel = sourceLabel
+        self.alternatives = alternatives
     }
 }
 
@@ -49,7 +168,8 @@ public enum FaceLayoutReviewer {
         layout: FaceLayout,
         subjectMask: FloatPlane,
         imageWidth: Int,
-        imageHeight: Int
+        imageHeight: Int,
+        approvalPolicy: FaceLayoutApprovalPolicy = .manualOnly
     ) -> FaceLayoutReview {
         let imageRect = CGRect(x: 0, y: 0, width: imageWidth, height: imageHeight)
         let subjectRect = subjectBounds(
@@ -109,7 +229,11 @@ public enum FaceLayoutReviewer {
         // still surface as uncertain instead of silently cutting wrong layers.
         let geometryMultiplier = pow(0.78, Float(issues.filter { $0 != .lowEstimatorConfidence }.count))
         let confidence = min(max(layout.confidence * geometryMultiplier, 0), 1)
-        return FaceLayoutReview(confidence: confidence, issues: issues)
+        return FaceLayoutReview(
+            confidence: confidence,
+            issues: issues,
+            approvalPolicy: approvalPolicy
+        )
     }
 
     private static func subjectBounds(

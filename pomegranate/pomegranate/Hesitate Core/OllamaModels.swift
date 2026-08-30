@@ -15,6 +15,9 @@ struct OllamaChatMessage: Codable, Equatable, Sendable {
 
     let role: Role
     let content: String
+    /// Ollama vision models accept base64-encoded images on a user message.
+    /// Ordinary chat leaves this nil, so its existing wire format is unchanged.
+    var images: [String]? = nil
 }
 
 struct OllamaReply: Equatable {

@@ -47,6 +47,31 @@ private func part(
     }
 }
 
+@Test func nonFiniteParametersFallBackToRestGeometry() {
+    let rig = makeRig(parts: [
+        part(id: "a", deformations: [
+            .translate(parameter: .bodyAngleX, gainX: 0.01, gainY: 0),
+            .rotate3D(
+                parameter: .angleX,
+                axis: .y,
+                pivot: SIMD3(0.5, 1, 0),
+                degreesPerUnit: 1
+            ),
+        ]),
+    ])
+    let planar = DeformationEvaluator(rig: rig)
+    let depth = DeformationEvaluator3D(rig: rig)
+
+    let planarRest = planar.evaluate(parameters: [:])["a"]!
+    let planarInvalid = planar.evaluate(parameters: [.bodyAngleX: .nan])["a"]!
+    #expect(planarInvalid == planarRest)
+
+    let depthRest = depth.evaluate(parameters: [:])["a"]!
+    let depthInvalid = depth.evaluate(parameters: [.angleX: .infinity])["a"]!
+    #expect(depthInvalid == depthRest)
+    #expect(depthInvalid.allSatisfy { $0.x.isFinite && $0.y.isFinite && $0.z.isFinite })
+}
+
 @Test func rotationIsRigidAroundPivot() {
     let rig = makeRig(parts: [
         part(id: "a", deformations: [.rotate(parameter: .angleZ, pivot: SIMD2(0.5, 1.0), degreesPerUnit: 1)])
@@ -212,6 +237,341 @@ private func part(
     }
 }
 
+@Test func integrityMetricsDetectsOnlyFlippedTrianglesAsMeshInversions() {
+    let mesh = DeformableMesh(
+        vertices: [
+            SIMD2(10, 10),
+            SIMD2(10, 90),
+            SIMD2(90, 10),
+        ],
+        uvs: [
+            SIMD2(0, 0),
+            SIMD2(0, 1),
+            SIMD2(1, 0),
+        ],
+        indices: [0, 1, 2]
+    )
+    let triangle = AvatarPart(
+        id: "triangle",
+        kind: .body,
+        rect: CGRect(x: 10, y: 10, width: 80, height: 80),
+        zOrder: 0,
+        mesh: mesh
+    )
+    let rig = AvatarRig(
+        imageWidth: 100,
+        imageHeight: 100,
+        parts: [triangle],
+        parameters: []
+    )
+    let rest = ["triangle": mesh.vertices]
+    let stable = RigIntegrityMetrics.measure(rig: rig, evaluatedVertices: rest)
+    #expect(stable.meshInversionCount == 0)
+
+    let flipped = [
+        "triangle": [
+            mesh.vertices[0],
+            mesh.vertices[2],
+            mesh.vertices[1],
+        ],
+    ]
+    let metrics = RigIntegrityMetrics.measure(rig: rig, evaluatedVertices: flipped)
+    #expect(metrics.meshInversionCount == 1)
+}
+
+@Test func integrityCoverageRasterizerHasStableSyntheticBaseline() {
+    let imageRect = CGRect(x: 0, y: 0, width: 100, height: 100)
+    let halfRect = CGRect(x: 0, y: 0, width: 50, height: 100)
+    let body = AvatarPart(
+        id: "body",
+        kind: .body,
+        rect: imageRect,
+        zOrder: 0,
+        mesh: .grid(rect: imageRect, columns: 1, rows: 1)
+    )
+    let foreground = AvatarPart(
+        id: "foreground",
+        kind: .accessory,
+        rect: halfRect,
+        zOrder: 1,
+        mesh: .grid(rect: halfRect, columns: 1, rows: 1)
+    )
+    let rig = AvatarRig(
+        imageWidth: 100,
+        imageHeight: 100,
+        parts: [body, foreground],
+        parameters: []
+    )
+    let movedForeground = foreground.mesh.vertices.map { $0 + SIMD2<Float>(50, 0) }
+    let unknown = FloatPlane(width: 2, height: 2, fill: 1)
+    let metrics = RigIntegrityMetrics.measure(
+        rig: rig,
+        evaluatedVertices: [
+            body.id: body.mesh.vertices,
+            foreground.id: movedForeground,
+        ],
+        unknownCoverageByPartID: [foreground.id: unknown]
+    )
+
+    #expect(metrics.meshInversionCount == 0)
+    #expect(abs(metrics.holeArea) < 0.000_001)
+    #expect(abs(metrics.ghostArea - 0.5) < 0.000_001)
+    #expect(abs(metrics.unknownExposure - 0.5) < 0.000_001)
+}
+
+@Test func integrityCoverageRasterizerMeasuresVacatedRestAreaAsHole() {
+    let leftRect = CGRect(x: 0, y: 0, width: 50, height: 100)
+    let part = AvatarPart(
+        id: "part",
+        kind: .body,
+        rect: leftRect,
+        zOrder: 0,
+        mesh: .grid(rect: leftRect, columns: 1, rows: 1)
+    )
+    let rig = AvatarRig(
+        imageWidth: 100,
+        imageHeight: 100,
+        parts: [part],
+        parameters: []
+    )
+    let moved = part.mesh.vertices.map { $0 + SIMD2<Float>(50, 0) }
+    let metrics = RigIntegrityMetrics.measure(
+        rig: rig,
+        evaluatedVertices: [part.id: moved]
+    )
+
+    #expect(abs(metrics.holeArea - 0.5) < 0.000_001)
+    #expect(abs(metrics.ghostArea - 0.5) < 0.000_001)
+    #expect(metrics.unknownExposure == 0)
+}
+
+@Test func threeDimensionalIntegrityUsesRendererPerspectiveAndRejectsNonFiniteVertices() {
+    let rect = CGRect(x: 55, y: 30, width: 30, height: 40)
+    let part = AvatarPart(
+        id: "depth",
+        kind: .head,
+        rect: rect,
+        zOrder: 0,
+        mesh: .grid(rect: rect, columns: 1, rows: 1)
+    )
+    let rig = AvatarRig(
+        imageWidth: 100,
+        imageHeight: 100,
+        parts: [part],
+        parameters: []
+    )
+    let reference = [
+        part.id: part.mesh.vertices.map { SIMD3<Float>($0.x, $0.y, 0) },
+    ]
+    let forward = [
+        part.id: part.mesh.vertices.map { SIMD3<Float>($0.x, $0.y, 100) },
+    ]
+    let projected = RigIntegrityMetrics.measure(
+        rig: rig,
+        evaluatedVertices: forward,
+        referenceVertices: reference,
+        rasterResolution: 100
+    )
+    #expect(projected.holeArea > 0)
+    #expect(projected.ghostArea > 0)
+    #expect(projected.nonFiniteVertexCount == 0)
+
+    var invalid = forward
+    invalid[part.id]?[0].x = .nan
+    let nonFinite = RigIntegrityMetrics.measure(
+        rig: rig,
+        evaluatedVertices: invalid,
+        referenceVertices: reference,
+        rasterResolution: 100
+    )
+    #expect(nonFinite.nonFiniteVertexCount == 1)
+}
+
+@Test func legacyIntegrityMetricsDecodeWithZeroNonFiniteVertices() throws {
+    let legacy = Data(
+        #"{"meshInversionCount":1,"holeArea":0.1,"ghostArea":0.2,"unknownExposure":0.3}"#.utf8
+    )
+    let decoded = try JSONDecoder().decode(RigIntegrityMetrics.self, from: legacy)
+    #expect(decoded.meshInversionCount == 1)
+    #expect(decoded.nonFiniteVertexCount == 0)
+}
+
+@Test func validationPolicyRejectsSafetyFailuresAndReviewsQualityFailures() {
+    let policy = RigValidationPolicy(
+        safety: RigSafetyThresholds(maximumUnknownExposure: 0.1),
+        quality: RigQualityThresholds(maximumHoleArea: 0.1, maximumGhostArea: 0.1)
+    )
+    #expect(policy.disposition(for: RigIntegrityMetrics()) == .accepted)
+    #expect(
+        policy.disposition(for: RigIntegrityMetrics(holeArea: 0.2))
+            == .requiresReview
+    )
+    #expect(
+        policy.disposition(for: RigIntegrityMetrics(unknownExposure: 0.2))
+            == .rejected
+    )
+    #expect(
+        policy.disposition(for: RigIntegrityMetrics(nonFiniteVertexCount: 1))
+            == .rejected
+    )
+}
+
+@Test func poseSweepKeepsASeparateHardSafetyRangeForReviewableQuality() {
+    let rect = CGRect(x: 20, y: 20, width: 40, height: 40)
+    let moving = AvatarPart(
+        id: "moving",
+        kind: .head,
+        rect: rect,
+        zOrder: 0,
+        mesh: .grid(rect: rect, columns: 1, rows: 1),
+        deformations: [
+            .translate(parameter: .angleX, gainX: 0.01, gainY: 0),
+        ]
+    )
+    let rig = AvatarRig(
+        imageWidth: 100,
+        imageHeight: 100,
+        parts: [moving],
+        parameters: StandardParameters.all
+    )
+    let plan = PoseSweepPlan(
+        yawDegrees: [0, 10],
+        pitchDegrees: [0],
+        thresholds: RigIntegrityThresholds(
+            maximumMeshInversionCount: 0,
+            maximumHoleArea: 0,
+            maximumGhostArea: 0,
+            maximumUnknownExposure: 0
+        ),
+        rasterResolution: 100
+    )
+    let result = PoseSweepValidator.validate(rig: rig, plan: plan)
+    let moved = PoseSweepSample(yawDegrees: 10, pitchDegrees: 0)
+
+    #expect(result.dispositionsByPose[moved] == .requiresReview)
+    #expect(result.validatedPoseLimits.maximumYawDegrees == 0)
+    #expect(result.safetyPoseLimits.maximumYawDegrees == 10)
+}
+
+@Test func poseSweepStopsAtTheFirstInvertingYawAndKeepsTheSafeDirection() {
+    let rect = CGRect(x: 10, y: 10, width: 80, height: 80)
+    let scalable = AvatarPart(
+        id: "scalable",
+        kind: .head,
+        rect: rect,
+        zOrder: 0,
+        mesh: .grid(rect: rect, columns: 1, rows: 1),
+        deformations: [
+            .scale(
+                parameter: .angleX,
+                pivot: SIMD2(0.5, 0.5),
+                gainX: -0.06,
+                gainY: 0
+            ),
+        ]
+    )
+    let rig = AvatarRig(
+        imageWidth: 100,
+        imageHeight: 100,
+        parts: [scalable],
+        parameters: StandardParameters.all
+    )
+    let plan = PoseSweepPlan(
+        yawDegrees: [-20, -10, 0, 10, 20],
+        pitchDegrees: [0],
+        thresholds: RigIntegrityThresholds(
+            maximumMeshInversionCount: 0,
+            maximumHoleArea: 1,
+            maximumGhostArea: 1,
+            maximumUnknownExposure: 1
+        ),
+        rasterResolution: 64
+    )
+    let result = PoseSweepValidator.validate(rig: rig, plan: plan)
+
+    #expect(result.validatedPoseLimits.minimumYawDegrees == -20)
+    #expect(result.validatedPoseLimits.maximumYawDegrees == 10)
+    #expect(
+        result.metricsByPose[
+            PoseSweepSample(yawDegrees: 20, pitchDegrees: 0)
+        ]?.meshInversionCount == 2
+    )
+}
+
+@Test func twoDimensionalWarpKeyformUsesExactCorrectivesAndBilinearCorners() {
+    let rect = CGRect(x: 0, y: 0, width: 10, height: 10)
+    let mesh = DeformableMesh.grid(rect: rect, columns: 1, rows: 1)
+    func key(_ x: Float, _ y: Float, _ offset: SIMD2<Float>) -> WarpKeyformKey {
+        WarpKeyformKey(
+            parameterXValue: x,
+            parameterYValue: y,
+            vertexOffsets: [SIMD2<Float>](repeating: offset, count: mesh.vertexCount)
+        )
+    }
+    let keys = [
+        key(0, -1, SIMD2(0, 0)),
+        key(1, -1, SIMD2(10, 0)),
+        key(0, 1, SIMD2(0, 20)),
+        key(1, 1, SIMD2(10, 20)),
+        key(0.5, 0, SIMD2(7, 12)),
+    ]
+    let part = AvatarPart(
+        id: "keyed",
+        kind: .mouth,
+        rect: rect,
+        zOrder: 0,
+        mesh: mesh,
+        deformations: [
+            .warpKeyform(
+                parameterX: .mouthOpen,
+                parameterY: .mouthForm,
+                keys: keys
+            ),
+        ]
+    )
+    let rig = AvatarRig(
+        imageWidth: 10,
+        imageHeight: 10,
+        parts: [part],
+        parameters: StandardParameters.all
+    )
+    let evaluator = DeformationEvaluator(rig: rig)
+    let exact = evaluator.evaluate(parameters: [.mouthOpen: 0.5, .mouthForm: 0])["keyed"]!
+    #expect(simd_distance(exact[0], mesh.vertices[0] + SIMD2(7, 12)) < 0.001)
+
+    let interpolated = evaluator.evaluate(
+        parameters: [.mouthOpen: 0.25, .mouthForm: 0]
+    )["keyed"]!
+    #expect(simd_distance(interpolated[0], mesh.vertices[0] + SIMD2(2.5, 10)) < 0.001)
+
+    let defaults = evaluator.evaluate(parameters: [:])["keyed"]!
+    let nonFinite = evaluator.evaluate(
+        parameters: [.mouthOpen: .nan, .mouthForm: .infinity]
+    )["keyed"]!
+    #expect(nonFinite == defaults)
+    #expect(nonFinite.allSatisfy { $0.x.isFinite && $0.y.isFinite })
+}
+
+@Test func legacyProceduralDeformationDocumentStillDecodesWithoutKeyforms() throws {
+    let legacyPart = part(
+        id: "legacy",
+        deformations: [
+            .scale(
+                parameter: .mouthOpen,
+                pivot: SIMD2(0.5, 0.5),
+                gainX: -0.1,
+                gainY: 0.9
+            ),
+        ]
+    )
+    let legacyRig = makeRig(parts: [legacyPart])
+    let restored = try JSONDecoder().decode(
+        AvatarRig.self,
+        from: JSONEncoder().encode(legacyRig)
+    )
+    #expect(restored == legacyRig)
+}
+
 @Test func headTiltIsSharedWithTheBodyWithoutChangingTheTotalAngle() {
     let plan = PartPlanner.plan(
         layout: FaceLayout(
@@ -277,7 +637,7 @@ private func part(
     )
     let depth = DepthMap(width: 10, height: 13, fill: 0.2)
     let rig = BindingSynthesizer.makeDepthRig(plan: plan, depthMap: depth)
-    #expect(rig.formatVersion == 2)
+    #expect(rig.formatVersion == AvatarRig.currentFormatVersion)
     #expect(rig.firstPart(ofKind: .head)?.deformations.contains {
         if case .rotate3D(parameter: .angleX, axis: .y, _, _) = $0 { return true }
         return false
@@ -603,6 +963,78 @@ private func part(
     // face being vertically squashed rather than nodding.
     #expect(pitchedEyeY - restEyeY > 2)
     #expect(abs(pitchedSpacing / restSpacing - 1) < 0.01)
+}
+
+@Test func depthFeatureCardsStayBoundToTheEvaluatedHeadSurface() throws {
+    let headRect = CGRect(x: 0, y: 0, width: 200, height: 200)
+    var head = AvatarPart(
+        id: "head",
+        kind: .head,
+        rect: headRect,
+        pivot: SIMD2(0.5, 1),
+        zOrder: 0,
+        mesh: .grid(rect: headRect, columns: 2, rows: 2),
+        deformations: [
+            .rotate3D(
+                parameter: .angleX,
+                axis: .y,
+                pivot: SIMD3(0.5, 1, 0),
+                degreesPerUnit: 1
+            ),
+            .rotate3D(
+                parameter: .angleY,
+                axis: .x,
+                pivot: SIMD3(0.5, 1, 0),
+                degreesPerUnit: 1
+            ),
+        ]
+    )
+    head.mesh.depths = [
+        0, 80, 0,
+        0, 80, 0,
+        0, 0, 0,
+    ]
+    var eye = AvatarPart(
+        id: "eye",
+        kind: .eyeLeft,
+        parentID: head.id,
+        rect: CGRect(x: 40, y: 70, width: 40, height: 20),
+        pivot: SIMD2(0.5, 0.5),
+        zOrder: 1,
+        mesh: .grid(rect: CGRect(x: 40, y: 70, width: 40, height: 20), columns: 2, rows: 2),
+        deformations: []
+    )
+    // Reproduce an independently sampled feature card disagreeing with the
+    // coarser head grid. The evaluator must not rotate this depth separately.
+    eye.mesh.depths = [Float](repeating: 180, count: eye.mesh.vertexCount)
+    let rig = makeRig(parts: [head, eye])
+    let evaluated = DeformationEvaluator3D(rig: rig).evaluate(parameters: [
+        .angleX: 20,
+        .angleY: 6,
+    ])
+    let headVertices = try #require(evaluated[head.id])
+    let eyeVertices = try #require(evaluated[eye.id])
+
+    func sampleHead(at point: SIMD2<Float>) -> SIMD3<Float> {
+        let gridX = point.x / 100
+        let gridY = point.y / 100
+        let column0 = min(1, Int(gridX.rounded(.down)))
+        let row0 = min(1, Int(gridY.rounded(.down)))
+        let tx = gridX - Float(column0)
+        let ty = gridY - Float(row0)
+        let stride = 3
+        let topLeft = headVertices[row0 * stride + column0]
+        let topRight = headVertices[row0 * stride + column0 + 1]
+        let bottomLeft = headVertices[(row0 + 1) * stride + column0]
+        let bottomRight = headVertices[(row0 + 1) * stride + column0 + 1]
+        let top = topLeft + (topRight - topLeft) * tx
+        let bottom = bottomLeft + (bottomRight - bottomLeft) * tx
+        return top + (bottom - top) * ty
+    }
+
+    for (rest, featureVertex) in zip(eye.mesh.vertices, eyeVertices) {
+        #expect(simd_distance(featureVertex, sampleHead(at: rest)) < 0.001)
+    }
 }
 
 @Test func productionDepthRigCombinedTurnKeepsFiniteVerticesAndAClosedNeckSeam() {

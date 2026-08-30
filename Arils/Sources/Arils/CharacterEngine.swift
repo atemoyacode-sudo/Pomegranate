@@ -51,6 +51,20 @@ public final class CharacterEngine {
     /// Optional external gaze target, normalized -1...1 (x right, y up),
     /// e.g. from a camera face position. Takes precedence over the pointer.
     public var externalGazeTarget: SIMD2<Float>?
+    /// Latest local face-landmark sample supplied by the host. The motion
+    /// controller treats it as a secondary bias, never as an ownership
+    /// override for authored blink, gaze, lip sync, or idle motion.
+    public var faceTrackingInput: FaceTrackingInput?
+    /// 0...1 camera-performance contribution. The conservative default keeps
+    /// Arils motion visible while making a tracked face readable.
+    public var faceTrackingBlend: Float {
+        get { storedFaceTrackingBlend }
+        set {
+            storedFaceTrackingBlend = newValue.isFinite
+                ? min(max(newValue, 0), 1)
+                : 0
+        }
+    }
     /// Optional renderer-facing yaw override in degrees. Quality uses this to
     /// make manual and automatic hybrid turns drive the v2 depth rig exactly;
     /// Standard engines leave it nil and retain motion-generated yaw.
@@ -65,6 +79,7 @@ public final class CharacterEngine {
 
     private let controller: MotionController
     private nonisolated let lipSyncAnalyzer = LipSyncAnalyzer()
+    private var storedFaceTrackingBlend: Float = 0.65
 
     // Pointer/petting state fed by the view.
     private var hoverImagePoint: SIMD2<Float>?
@@ -160,7 +175,7 @@ public final class CharacterEngine {
     public func parameters(at time: Double) -> [ParameterID: Float] {
         var values = controller.update(at: time, inputs: currentInputs(at: time))
         if let viewAngleXOverride, viewAngleXOverride.isFinite {
-            values[.angleX] = min(max(viewAngleXOverride, -20), 20)
+            values[.angleX] = avatar.rig.validatedPoseLimits.clampedYaw(viewAngleXOverride)
         }
         return values
     }
@@ -212,8 +227,10 @@ public final class CharacterEngine {
             petting: currentPetting(at: time),
             energy: energy,
             headPitch: viewAngleYOverride.flatMap { value in
-                value.isFinite ? min(max(value, -20), 20) : nil
-            }
+                value.isFinite ? avatar.rig.validatedPoseLimits.clampedPitch(value) : nil
+            },
+            faceTracking: faceTrackingInput,
+            faceTrackingBlend: storedFaceTrackingBlend
         )
     }
 

@@ -51,6 +51,41 @@ struct OllamaClient {
         }
     }
 
+    /// One-shot structured vision request used by Arils AI alignment. This is
+    /// intentionally separate from conversational chat: it does not touch chat
+    /// history or the motion/TTS response schema.
+    func arilsFaceLayoutAdjustment(
+        model: String,
+        prompt: String,
+        imageBase64: String
+    ) async throws -> String {
+        let messages = [
+            OllamaChatMessage(
+                role: .user,
+                content: prompt,
+                images: [imageBase64]
+            )
+        ]
+        do {
+            return try await nonStreamingChat(
+                model: model,
+                messages: messages,
+                format: .arilsFaceLayoutSchema
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            Self.logger.notice(
+                "Ollama vision schema request failed; retrying in JSON mode. error=\(error.localizedDescription, privacy: .public)"
+            )
+            return try await nonStreamingChat(
+                model: model,
+                messages: messages,
+                format: .string("json")
+            )
+        }
+    }
+
     private func streamingChat(
         model: String,
         messages: [OllamaChatMessage],
@@ -308,6 +343,44 @@ private enum JSONValue: Encodable {
             .string("response"),
             .string("motion_state"),
             .string("tts")
+        ])
+    ])
+
+    private static let normalizedRectSchema: JSONValue = .object([
+        "type": .string("object"),
+        "additionalProperties": .bool(false),
+        "properties": .object([
+            "x": .object(["type": .string("number"), "minimum": .number(0), "maximum": .number(1)]),
+            "y": .object(["type": .string("number"), "minimum": .number(0), "maximum": .number(1)]),
+            "width": .object(["type": .string("number"), "minimum": .number(0), "maximum": .number(1)]),
+            "height": .object(["type": .string("number"), "minimum": .number(0), "maximum": .number(1)])
+        ]),
+        "required": .array([.string("x"), .string("y"), .string("width"), .string("height")])
+    ])
+
+    static let arilsFaceLayoutSchema: JSONValue = .object([
+        "type": .string("object"),
+        "additionalProperties": .bool(false),
+        "properties": .object([
+            "operation": .object([
+                "type": .string("string"),
+                "enum": .array([.string("POME_ARILS_FACE_LAYOUT_V1")])
+            ]),
+            "head": normalizedRectSchema,
+            "eye_left": normalizedRectSchema,
+            "eye_right": normalizedRectSchema,
+            "mouth": normalizedRectSchema,
+            "confidence": .object([
+                "type": .string("number"),
+                "minimum": .number(0),
+                "maximum": .number(1)
+            ]),
+            "explanation": .object(["type": .string("string")])
+        ]),
+        "required": .array([
+            .string("operation"), .string("head"), .string("eye_left"),
+            .string("eye_right"), .string("mouth"), .string("confidence"),
+            .string("explanation")
         ])
     ])
 

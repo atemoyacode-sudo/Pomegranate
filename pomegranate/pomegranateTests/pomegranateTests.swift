@@ -282,6 +282,20 @@ struct pomegranateTests {
         #expect(PetEvasionStyleResolver.style(officialCharacterID: nil, importedStyle: nil) == .calm)
     }
 
+    @Test func trilobiteOwnsConversationCaptureNotificationsWithoutContentView() {
+        let notificationCenter = NotificationCenter()
+        let trilobite = TrilobiteEngine(notificationCenter: notificationCenter)
+
+        #expect(!trilobite.conversationAudioCaptureActive)
+
+        notificationCenter.post(name: .pomegranateSpeechCaptureWillStart, object: nil)
+        #expect(trilobite.conversationAudioCaptureActive)
+        #expect(trilobite.snapshot.audioLevel == 0)
+
+        notificationCenter.post(name: .pomegranateSpeechCaptureDidStop, object: nil)
+        #expect(!trilobite.conversationAudioCaptureActive)
+    }
+
     @Test func cherryConnectionDelaysMotionAfterStateChange() async throws {
         let core = HesitateCore()
         core.request(.surprised)
@@ -989,6 +1003,7 @@ struct pomegranateTests {
             selectedBrain: .codex,
             automaticExternalBrain: .codex,
             codexServerURL: "ws://127.0.0.1:4500",
+            claudeCodeBridgeURL: "http://127.0.0.1:4510",
             workspacePath: "/tmp/project"
         )
         #expect(manual.resolvedBrain(for: "こんにちは") == .codex)
@@ -1000,18 +1015,26 @@ struct pomegranateTests {
         #expect(automatic.resolvedBrain(for: "Tell me the contest result") == .onDevice)
         #expect(automatic.resolvedBrain(for: "このファイルのバグを修正して") == .codex)
         #expect(automatic.resolvedBrain(for: "Run the tests and fix the build") == .codex)
+
+        automatic.automaticExternalBrain = .claudeCode
+        #expect(automatic.resolvedBrain(for: "Implement this feature") == .claudeCode)
     }
 
-    @Test func unimplementedManualProviderFallsBackOnDevice() {
+    @Test func claudeCodeIsImplementedWhileAntigravityFallsBackOnDevice() {
         let preferences = PomeAgentPreferences(
             routingPolicy: .manual,
             selectedBrain: .claudeCode,
             automaticExternalBrain: .antigravity,
             codexServerURL: "ws://127.0.0.1:4500",
+            claudeCodeBridgeURL: "http://127.0.0.1:4510",
             workspacePath: ""
         )
 
-        #expect(preferences.resolvedBrain(for: "anything") == .onDevice)
+        #expect(preferences.resolvedBrain(for: "anything") == .claudeCode)
+
+        var antigravity = preferences
+        antigravity.selectedBrain = .antigravity
+        #expect(antigravity.resolvedBrain(for: "anything") == .onDevice)
     }
 
     @Test func officialPersonalityCannotBeOverriddenByImportedCharacterSettings() {
@@ -1057,6 +1080,29 @@ struct pomegranateTests {
         #expect(CodexAppServerSession.isAllowedServerURL("ws://[::1]:4500"))
         #expect(!CodexAppServerSession.isAllowedServerURL("https://127.0.0.1:4500"))
         #expect(!CodexAppServerSession.isAllowedServerURL("ws://example.com:4500"))
+    }
+
+    @Test func claudeCodeBridgeOnlyAllowsLoopbackConnections() {
+        #expect(ClaudeCodeBridgeSession.isAllowedBridgeURL("http://127.0.0.1:4510"))
+        #expect(ClaudeCodeBridgeSession.isAllowedBridgeURL("https://localhost:4510"))
+        #expect(ClaudeCodeBridgeSession.isAllowedBridgeURL("http://[::1]:4510"))
+        #expect(!ClaudeCodeBridgeSession.isAllowedBridgeURL("ws://127.0.0.1:4510"))
+        #expect(!ClaudeCodeBridgeSession.isAllowedBridgeURL("http://example.com:4510"))
+        #expect(!ClaudeCodeBridgeSession.isAllowedBridgeURL("http://127.0.0.1:4510/remote"))
+    }
+
+    @Test func claudeCodeApprovalDetailShowsToolAndExactInput() {
+        let detail = ClaudeCodeBridgeSession.approvalDetail(
+            toolName: "Bash",
+            input: .object([
+                "command": .string("swift test"),
+                "description": .string("Run package tests")
+            ])
+        )
+
+        #expect(detail.contains("run a command"))
+        #expect(detail.contains("swift test"))
+        #expect(detail.contains("Run package tests"))
     }
 
     @Test func codexPermissionApprovalDetailShowsExactScope() {
@@ -1194,6 +1240,241 @@ struct pomegranateTests {
                 preferredModel: "missing"
             ) == "first"
         )
+    }
+
+    @Test func lmStudioClientListsOnlyConversationalModelsFromNativeAPI() async throws {
+        let host = "pomegranate-lmstudio-models.test"
+        OllamaClientURLProtocol.reset(host: host)
+        OllamaClientURLProtocol.setResponses([
+            .success(
+                #"{"models":[{"type":"embedding","key":"text-embed"},{"type":"llm","key":"local-chat"}]}"#
+            )
+        ], for: host)
+        let client = LMStudioClient(
+            endpoint: URL(string: "http://\(host):1234")!,
+            session: Self.stubbedURLSession()
+        )
+
+        let models = try await client.models()
+
+        #expect(models.map(\.name) == ["local-chat"])
+        let request = try #require(OllamaClientURLProtocol.requests(for: host).first)
+        #expect(request.url?.path == "/api/v1/models")
+    }
+
+    @Test func lmStudioClientUsesOpenAICompatibleStructuredChat() async throws {
+        let host = "pomegranate-lmstudio-chat.test"
+        OllamaClientURLProtocol.reset(host: host)
+        OllamaClientURLProtocol.setResponses([
+            .success(
+                #"{"choices":[{"message":{"content":"{\"response\":\"Hello.\",\"motion_state\":\"idle\",\"tts\":{\"emotion\":\"neutral\",\"intensity\":0.5,\"speaking_rate\":1.0}}"}}]}"#
+            )
+        ], for: host)
+        let client = LMStudioClient(
+            endpoint: URL(string: "http://\(host):1234")!,
+            session: Self.stubbedURLSession()
+        )
+
+        let reply = try await client.chat(
+            model: "local-chat",
+            messages: [OllamaChatMessage(role: .user, content: "Hello")]
+        )
+
+        #expect(reply.contains("Hello."))
+        let request = try #require(OllamaClientURLProtocol.requests(for: host).first)
+        #expect(request.url?.path == "/v1/chat/completions")
+        let body = try Self.jsonBody(from: request)
+        #expect(body["model"] as? String == "local-chat")
+        #expect(body["stream"] as? Bool == false)
+        #expect(body["response_format"] != nil)
+        #expect(body["draft_model"] == nil)
+    }
+
+    @Test func lmStudioClientStreamsOpenAICompatibleSSE() async throws {
+        let host = "pomegranate-lmstudio-stream.test"
+        OllamaClientURLProtocol.reset(host: host)
+        OllamaClientURLProtocol.setResponses([
+            .success(
+                """
+                data: {"choices":[{"delta":{"content":"Hello"}}]}
+
+                data: {"choices":[{"delta":{"content":" there."}}]}
+
+                data: [DONE]
+
+                """
+            )
+        ], for: host)
+        let client = LMStudioClient(
+            endpoint: URL(string: "http://\(host):1234")!,
+            session: Self.stubbedURLSession()
+        )
+        var deltas: [String] = []
+
+        let reply = try await client.chatStream(
+            model: "local-chat",
+            messages: [OllamaChatMessage(role: .user, content: "Hello")]
+        ) { delta in
+            deltas.append(delta)
+        }
+
+        #expect(reply == "Hello there.")
+        #expect(deltas == ["Hello", " there."])
+        let request = try #require(OllamaClientURLProtocol.requests(for: host).first)
+        #expect(request.url?.path == "/v1/chat/completions")
+        #expect(try Self.jsonBody(from: request)["stream"] as? Bool == true)
+    }
+
+    @Test func localAIConnectChecksBothAndPrefersLMStudio() async throws {
+        let ollamaHost = "pomegranate-local-ai-ollama.test"
+        let lmStudioHost = "pomegranate-local-ai-lmstudio.test"
+        OllamaClientURLProtocol.reset(host: ollamaHost)
+        OllamaClientURLProtocol.reset(host: lmStudioHost)
+        OllamaClientURLProtocol.setResponses([
+            .success(#"{"models":[{"name":"ollama-model"}]}"#)
+        ], for: ollamaHost)
+        OllamaClientURLProtocol.setResponses([
+            .success(#"{"models":[{"type":"llm","key":"lm-studio-model"}]}"#)
+        ], for: lmStudioHost)
+        let session = OllamaSession(
+            client: OllamaClient(
+                endpoint: URL(string: "http://\(ollamaHost)")!,
+                session: Self.stubbedURLSession()
+            ),
+            lmStudioClient: LMStudioClient(
+                endpoint: URL(string: "http://\(lmStudioHost):1234")!,
+                session: Self.stubbedURLSession()
+            )
+        )
+
+        await session.connect()
+
+        #expect(session.connectionState == .connected)
+        #expect(session.activeProvider == .lmStudio)
+        #expect(session.availableProviders == [.lmStudio, .ollama])
+        #expect(session.models.map(\.name) == ["lm-studio-model"])
+        #expect(session.selectedModel == "lm-studio-model")
+        #expect(OllamaClientURLProtocol.requests(for: lmStudioHost).count == 1)
+        #expect(OllamaClientURLProtocol.requests(for: ollamaHost).count == 1)
+    }
+
+    @Test func localAIConnectFallsBackToOllamaWhenLMStudioHasNoLLM() async {
+        let ollamaHost = "pomegranate-local-ai-fallback-ollama.test"
+        let lmStudioHost = "pomegranate-local-ai-fallback-lmstudio.test"
+        OllamaClientURLProtocol.reset(host: ollamaHost)
+        OllamaClientURLProtocol.reset(host: lmStudioHost)
+        OllamaClientURLProtocol.setResponses([
+            .success(#"{"models":[{"name":"ollama-model"}]}"#)
+        ], for: ollamaHost)
+        OllamaClientURLProtocol.setResponses([
+            .success(#"{"models":[{"type":"embedding","key":"embed-only"}]}"#)
+        ], for: lmStudioHost)
+        let session = OllamaSession(
+            client: OllamaClient(
+                endpoint: URL(string: "http://\(ollamaHost)")!,
+                session: Self.stubbedURLSession()
+            ),
+            lmStudioClient: LMStudioClient(
+                endpoint: URL(string: "http://\(lmStudioHost):1234")!,
+                session: Self.stubbedURLSession()
+            )
+        )
+
+        await session.connect()
+
+        #expect(session.activeProvider == .ollama)
+        #expect(session.selectedModel == "ollama-model")
+    }
+
+    // MARK: - Arils AI alignment
+
+    @Test func arilsAIAlignmentParserReadsFencedJSONAndConvertsNormalizedCoordinates() throws {
+        let response = """
+        Proposed alignment:
+        ```json
+        {
+          "operation": "POME_ARILS_FACE_LAYOUT_V1",
+          "head": {"x": 0.20, "y": 0.10, "width": 0.60, "height": 0.70},
+          "eye_left": {"x": 0.34, "y": 0.30, "width": 0.10, "height": 0.08},
+          "eye_right": {"x": 0.56, "y": 0.30, "width": 0.10, "height": 0.08},
+          "mouth": {"x": 0.43, "y": 0.50, "width": 0.14, "height": 0.08},
+          "confidence": 0.82,
+          "explanation": "Moved the head boundary above the torso."
+        }
+        ```
+        """
+
+        let result = try ArilsAIAdjustmentParser.parse(
+            response,
+            imageSize: CGSize(width: 1_000, height: 800),
+            provider: .claudeCode
+        )
+
+        #expect(result.provider == .claudeCode)
+        #expect(result.layout.headRect == CGRect(x: 200, y: 80, width: 600, height: 560))
+        #expect(result.layout.eyeLeftRect == CGRect(x: 340, y: 240, width: 100, height: 64))
+        #expect(result.layout.mouthRect == CGRect(x: 430, y: 400, width: 140, height: 64))
+        #expect(abs(result.confidence - 0.82) < 0.0001)
+    }
+
+    @Test func arilsAIAlignmentParserRejectsMouthAboveEyes() {
+        let response = """
+        {
+          "operation": "POME_ARILS_FACE_LAYOUT_V1",
+          "head": {"x": 0.20, "y": 0.10, "width": 0.60, "height": 0.70},
+          "eye_left": {"x": 0.34, "y": 0.30, "width": 0.10, "height": 0.08},
+          "eye_right": {"x": 0.56, "y": 0.30, "width": 0.10, "height": 0.08},
+          "mouth": {"x": 0.43, "y": 0.20, "width": 0.14, "height": 0.08},
+          "confidence": 0.99,
+          "explanation": "Invalid on purpose."
+        }
+        """
+
+        do {
+            _ = try ArilsAIAdjustmentParser.parse(
+                response,
+                imageSize: CGSize(width: 1_000, height: 800),
+                provider: .ollama
+            )
+            Issue.record("A mouth above the eyes must never reach the preview.")
+        } catch let error as ArilsAIAdjustmentError {
+            #expect(error == .invalidGeometry("the mouth must be below the eyes."))
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+    }
+
+    @Test func ollamaArilsAlignmentRequestIncludesImageAndVersionedSchema() async throws {
+        let host = "pomegranate-arils-ai.test"
+        OllamaClientURLProtocol.reset(host: host)
+        OllamaClientURLProtocol.setResponses([
+            .success(
+                #"{"message":{"content":"{\"operation\":\"POME_ARILS_FACE_LAYOUT_V1\"}"},"done":true}"#
+            )
+        ], for: host)
+        let client = OllamaClient(
+            endpoint: URL(string: "http://\(host)")!,
+            session: Self.stubbedURLSession()
+        )
+
+        _ = try await client.arilsFaceLayoutAdjustment(
+            model: "vision-model",
+            prompt: "Inspect the markers.",
+            imageBase64: "cG5n"
+        )
+
+        let request = try #require(OllamaClientURLProtocol.requests(for: host).first)
+        let body = try Self.jsonBody(from: request)
+        #expect(body["model"] as? String == "vision-model")
+        #expect(body["stream"] as? Bool == false)
+        let messages = try #require(body["messages"] as? [[String: Any]])
+        #expect(messages.count == 1)
+        #expect(messages[0]["content"] as? String == "Inspect the markers.")
+        #expect(messages[0]["images"] as? [String] == ["cG5n"])
+        let format = try #require(body["format"] as? [String: Any])
+        let properties = try #require(format["properties"] as? [String: Any])
+        let operation = try #require(properties["operation"] as? [String: Any])
+        #expect(operation["enum"] as? [String] == ["POME_ARILS_FACE_LAYOUT_V1"])
     }
 
     @Test func ollamaResponseParserReadsStructuredMotionState() {
@@ -2704,6 +2985,47 @@ private final class LaMaClientURLProtocol: URLProtocol, @unchecked Sendable {
 // MARK: - Aril Bridge persistence
 
 struct ArilBridgePersistenceTests {
+    @Test func faceLandmarkAspectRatioIsScaleInvariant() {
+        let small = TrilobiteFaceMetrics.aspectRatio(points: [
+            CGPoint(x: 0, y: 0),
+            CGPoint(x: 2, y: 0),
+            CGPoint(x: 2, y: 1),
+            CGPoint(x: 0, y: 1),
+        ])
+        let large = TrilobiteFaceMetrics.aspectRatio(points: [
+            CGPoint(x: 10, y: 20),
+            CGPoint(x: 30, y: 20),
+            CGPoint(x: 30, y: 30),
+            CGPoint(x: 10, y: 30),
+        ])
+        #expect(abs(small - 0.5) < 0.0001)
+        #expect(abs(large - small) < 0.0001)
+    }
+
+    @Test func arilsFaceBridgeStaysInsideTheCameraPermissionGate() {
+        var snapshot = TrilobiteInputSnapshot.inactive
+        snapshot.cameraEnabled = true
+        snapshot.faceDetected = true
+        snapshot.faceLandmarksAvailable = true
+        snapshot.gazeX = 14
+        snapshot.gazeY = -9
+        snapshot.faceYawDegrees = 12
+        snapshot.leftEyeAspectRatio = 0.2
+        snapshot.rightEyeAspectRatio = 0.22
+        snapshot.mouthAspectRatio = 0.4
+        snapshot.faceTrackingConfidence = 0.9
+
+        let denied = TrilobiteArilsFaceBridge.input(from: snapshot)
+        #expect(denied.gazeTarget == nil)
+        #expect(denied.faceTracking == nil)
+
+        snapshot.cameraPermission = .granted
+        let granted = TrilobiteArilsFaceBridge.input(from: snapshot)
+        #expect(granted.gazeTarget == SIMD2<Float>(1, -1))
+        #expect(granted.faceTracking?.yawDegrees == 12)
+        #expect(granted.faceTracking?.confidence == 0.9)
+    }
+
     @Test func savedPetCharacterRoundTripsArilsArchiveData() throws {
         let payload = SavedPetCharacter(
             document: nil,

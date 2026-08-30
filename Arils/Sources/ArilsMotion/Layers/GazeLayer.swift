@@ -29,6 +29,7 @@ public final class GazeLayer: MotionLayer {
 
     private var idleFixation = SIMD2<Float>.zero
     private var idleFixationUntil: Double = -.greatestFiniteMagnitude
+    private var lastSaccadeTarget = SIMD2<Float>.zero
 
     public init(seed: UInt64) {
         self.rng = SeededRandom(seed: seed, stream: "gaze")
@@ -94,8 +95,13 @@ public final class GazeLayer: MotionLayer {
 
         // --- Eyes: spring + saccade kick on large errors -------------------
         let error = simd_distance(target, eyeSpring.value)
-        if error > 0.28 {
+        let targetShift = simd_distance(target, lastSaccadeTarget)
+        if error > 0.28, targetShift > 0.12 {
+            // A saccade is one response to a meaningful target change, not a
+            // per-frame force. Reapplying this kick every display refresh made
+            // high-refresh displays accelerate the eyes much more strongly.
             eyeSpring.velocity += (target - eyeSpring.value) * 16
+            lastSaccadeTarget = target
         }
         let eyes = eyeSpring.step(toward: target, deltaTime: dt)
 

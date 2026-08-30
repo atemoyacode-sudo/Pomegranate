@@ -43,10 +43,63 @@ public struct PhysicsRig: Codable, Equatable, Sendable {
     }
 }
 
+/// Pose range proven safe by the archive-build integrity sweep.
+///
+/// Limits are asymmetric because an occluding accessory or side-swept hair can
+/// make one direction unsafe before the other. Legacy archives decode to the
+/// historically supported ±20° yaw / ±6° pitch range.
+public struct ValidatedPoseLimits: Codable, Equatable, Sendable {
+    public var minimumYawDegrees: Float
+    public var maximumYawDegrees: Float
+    public var minimumPitchDegrees: Float
+    public var maximumPitchDegrees: Float
+
+    public static let legacyDefault = ValidatedPoseLimits(
+        minimumYawDegrees: -20,
+        maximumYawDegrees: 20,
+        minimumPitchDegrees: -6,
+        maximumPitchDegrees: 6
+    )
+
+    public init(
+        minimumYawDegrees: Float,
+        maximumYawDegrees: Float,
+        minimumPitchDegrees: Float,
+        maximumPitchDegrees: Float
+    ) {
+        self.minimumYawDegrees = Self.finiteMinimum(minimumYawDegrees)
+        self.maximumYawDegrees = Self.finiteMaximum(maximumYawDegrees)
+        self.minimumPitchDegrees = Self.finiteMinimum(minimumPitchDegrees)
+        self.maximumPitchDegrees = Self.finiteMaximum(maximumPitchDegrees)
+    }
+
+    public func clampedYaw(_ degrees: Float) -> Float {
+        guard degrees.isFinite else { return 0 }
+        return min(max(degrees, minimumYawDegrees), maximumYawDegrees)
+    }
+
+    public func clampedPitch(_ degrees: Float) -> Float {
+        guard degrees.isFinite else { return 0 }
+        return min(max(degrees, minimumPitchDegrees), maximumPitchDegrees)
+    }
+
+    public func yawMagnitude(positive: Bool) -> Float {
+        positive ? maximumYawDegrees : abs(minimumYawDegrees)
+    }
+
+    private static func finiteMinimum(_ value: Float) -> Float {
+        value.isFinite ? min(value, 0) : 0
+    }
+
+    private static func finiteMaximum(_ value: Float) -> Float {
+        value.isFinite ? max(value, 0) : 0
+    }
+}
+
 /// The complete, serializable rig document: everything needed to animate a
 /// character except the pixel data itself (see `AvatarArchive` for that).
 public struct AvatarRig: Codable, Equatable, Sendable {
-    public static let currentFormatVersion = 2
+    public static let currentFormatVersion = 3
 
     public var formatVersion: Int
     /// Source image dimensions in pixels; all part rects/meshes live in this space.
@@ -55,6 +108,7 @@ public struct AvatarRig: Codable, Equatable, Sendable {
     public var parts: [AvatarPart]
     public var parameters: [ParameterDescriptor]
     public var physics: PhysicsRig
+    public var validatedPoseLimits: ValidatedPoseLimits
 
     public init(
         formatVersion: Int = AvatarRig.currentFormatVersion,
@@ -62,7 +116,8 @@ public struct AvatarRig: Codable, Equatable, Sendable {
         imageHeight: Int,
         parts: [AvatarPart],
         parameters: [ParameterDescriptor],
-        physics: PhysicsRig = PhysicsRig()
+        physics: PhysicsRig = PhysicsRig(),
+        validatedPoseLimits: ValidatedPoseLimits = .legacyDefault
     ) {
         self.formatVersion = formatVersion
         self.imageWidth = imageWidth
@@ -70,6 +125,31 @@ public struct AvatarRig: Codable, Equatable, Sendable {
         self.parts = parts
         self.parameters = parameters
         self.physics = physics
+        self.validatedPoseLimits = validatedPoseLimits
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case formatVersion
+        case imageWidth
+        case imageHeight
+        case parts
+        case parameters
+        case physics
+        case validatedPoseLimits
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        formatVersion = try container.decode(Int.self, forKey: .formatVersion)
+        imageWidth = try container.decode(Int.self, forKey: .imageWidth)
+        imageHeight = try container.decode(Int.self, forKey: .imageHeight)
+        parts = try container.decode([AvatarPart].self, forKey: .parts)
+        parameters = try container.decode([ParameterDescriptor].self, forKey: .parameters)
+        physics = try container.decodeIfPresent(PhysicsRig.self, forKey: .physics) ?? PhysicsRig()
+        validatedPoseLimits = try container.decodeIfPresent(
+            ValidatedPoseLimits.self,
+            forKey: .validatedPoseLimits
+        ) ?? .legacyDefault
     }
 
     public func part(withID id: String) -> AvatarPart? {

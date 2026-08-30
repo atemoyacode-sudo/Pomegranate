@@ -178,6 +178,10 @@ private func settlePitch(_ model: inout QualityTurnModel, gazeY: Float?, seconds
     #expect(engine.currentGazeTarget == SIMD2(0.4, -0.1))
     engine.externalGazeTarget = SIMD2(.nan, 0)
     #expect(engine.currentGazeTarget == nil)
+    engine.faceTrackingBlend = 2
+    #expect(engine.faceTrackingBlend == 1)
+    engine.faceTrackingBlend = .nan
+    #expect(engine.faceTrackingBlend == 0)
     engine.viewAngleYOverride = .nan
     #expect(engine.parameters(at: 0)[.angleY]?.isFinite == true)
 }
@@ -335,32 +339,64 @@ private func expectNeckAligned(
         sideFileName: "side.png"
     )
     let quality = try QualityCharacterEngine(archive: archive)
+    let limits = archive.front.rig.validatedPoseLimits
     #expect(quality.front.viewAngleXOverride == 0)
     #expect(quality.front.viewAngleYOverride == 0)
+    #expect(quality.side.viewAngleXOverride == 0)
     #expect(quality.side.viewAngleYOverride == 0)
     quality.viewTurn = -1
     #expect(quality.sideBlend == 0) // no silent mirroring on the unsupported side
     quality.viewTurn = 1
     #expect(quality.sideBlend == 1)
-    #expect(quality.front.viewAngleXOverride == 20)
+    #expect(quality.front.viewAngleXOverride == limits.maximumYawDegrees)
     quality.viewTurn = 0
     quality.viewPitch = 1
-    #expect(quality.front.viewAngleYOverride == 6)
+    #expect(quality.front.viewAngleYOverride == limits.maximumPitchDegrees)
     #expect(quality.side.viewAngleYOverride == 0)
     quality.viewTurn = 0.6
-    #expect(abs((quality.front.viewAngleYOverride ?? -1) - 3) < 0.001)
+    #expect(
+        abs(
+            (quality.front.viewAngleYOverride ?? -1)
+                - limits.maximumPitchDegrees * (1 - quality.sideBlend)
+        ) < 0.001
+    )
     quality.viewTurn = 1
     #expect(quality.front.viewAngleYOverride == 0)
     quality.viewTurn = -0.35
     #expect(quality.sideBlend == 0)
-    #expect(quality.front.viewAngleXOverride == -20)
+    #expect(quality.front.viewAngleXOverride == limits.minimumYawDegrees)
     quality.hybrid3DEnabled = false
     quality.viewTurn = 0.5
     #expect(abs(quality.sideBlend - 0.5) < 0.001)
     #expect(quality.front.viewAngleXOverride == 0)
     #expect(quality.front.viewAngleYOverride == nil)
+    #expect(quality.side.viewAngleXOverride == 0)
     #expect(quality.side.viewAngleYOverride == nil)
     #expect(quality.front.avatar.rig == archive.front.rig)
+}
+
+@Test @MainActor func qualityContainerPausesOnlyFullyHiddenMetalViews() async throws {
+    let archive = try await AutoRigPipeline().makeQualityArchive(
+        front: syntheticCharacterImage(), side: syntheticCharacterImage(),
+        sideDirection: .right, sideFileName: "side.png"
+    )
+    let quality = try QualityCharacterEngine(archive: archive)
+    quality.automaticTurn = false
+    let container = quality.makeView()
+    let views = container.subviews.compactMap { $0 as? AvatarMetalView }
+    #expect(views.count == 2)
+    guard views.count == 2 else { return }
+    #expect(views[0].isRenderingEnabled)
+    #expect(!views[1].isRenderingEnabled)
+    #expect(quality.renderActivitySnapshot().activeRendererCount <= 1)
+
+    quality.viewTurn = 0.6
+    #expect(views[0].isRenderingEnabled)
+    #expect(views[1].isRenderingEnabled)
+
+    quality.viewTurn = 1
+    #expect(!views[0].isRenderingEnabled)
+    #expect(views[1].isRenderingEnabled)
 }
 
 @Test @MainActor func qualityEngineAppliesPersisted2DModeDuringInitialization() async throws {
@@ -419,6 +455,29 @@ private func expectNeckAligned(
     #expect(middle > 0 && middle < 1)
     #expect(QualityHybridTurnModel.profileBlend(viewTurn: 0.9, sideDirection: .right) == 1)
     #expect(QualityHybridTurnModel.profileBlend(viewTurn: -0.9, sideDirection: .right) == 0)
+}
+
+@Test func qualityHybridStartsCrossfadeAtThePersistedYawLimit() {
+    let limits = ValidatedPoseLimits(
+        minimumYawDegrees: -20,
+        maximumYawDegrees: 10,
+        minimumPitchDegrees: -6,
+        maximumPitchDegrees: 6
+    )
+    #expect(
+        QualityHybridTurnModel.profileBlend(
+            viewTurn: 0.17,
+            sideDirection: .right,
+            validatedPoseLimits: limits
+        ) == 0
+    )
+    #expect(
+        QualityHybridTurnModel.profileBlend(
+            viewTurn: 0.2,
+            sideDirection: .right,
+            validatedPoseLimits: limits
+        ) > 0
+    )
 }
 
 @Test @MainActor func metalRendererCompilesDepthAndFeatherPipelines() async throws {

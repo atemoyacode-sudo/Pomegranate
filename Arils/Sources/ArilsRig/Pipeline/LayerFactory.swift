@@ -23,6 +23,64 @@ public struct ExtractedLayers: Sendable {
 ///   blinking and speech reveal skin instead of transparency;
 /// - eye/mouth cutouts get feathered edges so they blend while moving.
 public enum LayerFactory {
+    /// Five procedural mouth poses on the existing 4x4 mouth mesh: four
+    /// corners of (open, form) plus a neutral center corrective.
+    public static func mouthWarpKeyforms(mesh: DeformableMesh) -> [WarpKeyformKey] {
+        func offsets(open: Float, form: Float) -> [SIMD2<Float>] {
+            let minX = mesh.vertices.map(\.x).min() ?? 0
+            let maxX = mesh.vertices.map(\.x).max() ?? minX
+            let minY = mesh.vertices.map(\.y).min() ?? 0
+            let maxY = mesh.vertices.map(\.y).max() ?? minY
+            let height = max(1, maxY - minY)
+            let centerX = (minX + maxX) * 0.5
+            let pivotY = minY + height * 0.32
+            let normalizedForm = min(max(form, -1), 1)
+            let normalizedOpen = min(max(open, 0), 1)
+            let closedScaleX = 0.94 + normalizedForm * 0.20
+            let openScaleX = 0.92 + normalizedForm * 0.22
+            let scaleX = closedScaleX
+                + (openScaleX - closedScaleX) * normalizedOpen
+            let openScaleY = 1.15 - normalizedForm * 0.12
+            let scaleY = 0.16 + (openScaleY - 0.16) * normalizedOpen
+            let downward = normalizedOpen * height * 0.06
+            return mesh.vertices.map { vertex in
+                let target = SIMD2(
+                    centerX + (vertex.x - centerX) * scaleX,
+                    pivotY + (vertex.y - pivotY) * scaleY + downward
+                )
+                return target - vertex
+            }
+        }
+
+        return [
+            WarpKeyformKey(
+                parameterXValue: 0,
+                parameterYValue: -1,
+                vertexOffsets: offsets(open: 0, form: -1)
+            ),
+            WarpKeyformKey(
+                parameterXValue: 0,
+                parameterYValue: 1,
+                vertexOffsets: offsets(open: 0, form: 1)
+            ),
+            WarpKeyformKey(
+                parameterXValue: 1,
+                parameterYValue: -1,
+                vertexOffsets: offsets(open: 1, form: -1)
+            ),
+            WarpKeyformKey(
+                parameterXValue: 1,
+                parameterYValue: 1,
+                vertexOffsets: offsets(open: 1, form: 1)
+            ),
+            WarpKeyformKey(
+                parameterXValue: 0.5,
+                parameterYValue: 0,
+                vertexOffsets: offsets(open: 0.5, form: 0)
+            ),
+        ]
+    }
+
     /// Builds the bounded mask an optional ML backend may repair. Coverage is
     /// derived from the maximum supported yaw/pitch displacement rather than a
     /// fixed-width rectangle. A safety overlap keeps the mask's straight edge
@@ -38,19 +96,35 @@ public enum LayerFactory {
             return nil
         }
 
+        let headProfile = HeadRegionProfile(plan: plan)
+        let envelope = underpaintEnvelope(for: plan)
         var maskImage = Bitmap(width: source.width, height: source.height)
         var containsRepairPixels = false
         for y in 0..<source.height {
             for x in 0..<source.width {
-                let rawMask = subjectMask.sample(
-                    u: Float(x) / Float(source.width - 1),
-                    v: Float(y) / Float(source.height - 1)
-                )
+                let rawMask: Float
+                if subjectMask.width == source.width,
+                   subjectMask.height == source.height {
+                    rawMask = subjectMask[x, y]
+                } else {
+                    rawMask = subjectMask.sample(
+                        u: Float(x) / Float(source.width - 1),
+                        v: Float(y) / Float(source.height - 1)
+                    )
+                }
                 let subject = sharpenMaskEdges
                     ? Interpolation.smoothstep(0.55, 0.9, rawMask)
                     : rawMask
-                let weights = underpaintWeights(x: x, y: y, plan: plan)
-                let shouldRepair = subject > 0.08 && max(weights.collar, weights.side) > 0.02
+                let weights = underpaintWeights(
+                    x: x,
+                    y: y,
+                    plan: plan,
+                    envelope: envelope
+                )
+                let ownership = headProfile.ownershipWeight(x: CGFloat(x), y: CGFloat(y))
+                let shouldRepair = subject > 0.08
+                    && ownership > 0.02
+                    && max(weights.collar, weights.side) > 0.02
                 maskImage.setRGBA(
                     x: x,
                     y: y,
@@ -80,22 +154,39 @@ public enum LayerFactory {
 
         func maskValue(x: Int, y: Int) -> Float {
             guard width > 1, height > 1 else { return 0 }
-            let raw = subjectMask.sample(
-                u: Float(x) / Float(width - 1),
-                v: Float(y) / Float(height - 1)
-            )
+            let raw: Float
+            if subjectMask.width == width, subjectMask.height == height {
+                raw = subjectMask[x, y]
+            } else {
+                raw = subjectMask.sample(
+                    u: Float(x) / Float(width - 1),
+                    v: Float(y) / Float(height - 1)
+                )
+            }
             return sharpenMaskEdges ? Interpolation.smoothstep(0.55, 0.9, raw) : raw
         }
 
-        let neckY = Int(plan.neckY)
-        let headMinX = Int(plan.headRect.minX)
-        let headMaxX = Int(plan.headRect.maxX)
-
-        /// Head-cut predicate: subject pixels above the neck line within the
-        /// head's horizontal span belong to the head layer.
-        func isHeadZone(x: Int, y: Int) -> Bool {
-            y < neckY && x >= headMinX && x < headMaxX
+        /// Subject masks cap source coverage rather than multiplying it. This
+        /// matters for authoritative PNG alpha: applying the same 0.5 coverage
+        /// twice would turn a correct antialiased edge into 0.25.
+        func capAlpha(
+            _ bitmap: inout Bitmap,
+            x: Int,
+            y: Int,
+            to mask: Float
+        ) {
+            let current = bitmap.alpha(x: x, y: y)
+            let target = min(current, min(max(mask, 0), 1))
+            if target <= 0 {
+                bitmap.setRGBA(x: x, y: y, .zero)
+            } else if target < current, current > 0 {
+                bitmap.scaleAlpha(x: x, y: y, by: target / current)
+            }
         }
+
+        let neckY = Int(plan.neckY)
+        let headProfile = HeadRegionProfile(plan: plan)
+        let envelope = underpaintEnvelope(for: plan)
 
         // --- Body layer -----------------------------------------------------
         var body = source.cropped(to: plan.subjectRect)
@@ -180,18 +271,28 @@ public enum LayerFactory {
             for x in 0..<body.width {
                 let sourceX = bodyOriginX + x
                 let mask = maskValue(x: sourceX, y: sourceY)
-                if mask <= 0.02 {
-                    body.setRGBA(x: x, y: y, .zero)
-                    continue
-                }
-                if mask < 0.98 {
-                    body.scaleAlpha(x: x, y: y, by: mask)
-                }
-                guard isHeadZone(x: sourceX, y: sourceY) else { continue }
+                capAlpha(&body, x: x, y: y, to: mask)
+                guard body.alpha(x: x, y: y) > 0 else { continue }
+                let ownership = headProfile.ownershipWeight(
+                    x: CGFloat(sourceX),
+                    y: CGFloat(sourceY)
+                )
+                guard ownership > 0.001 else { continue }
+                let originalBodyPixel = body.rgba(x: x, y: y)
+                // Head alpha feathers gradually, but its backing must commit
+                // to low-frequency repair much earlier. Blending the original
+                // hair/collar texture in proportion to head alpha preserves
+                // vertical stripes, which reappear as a moving dark seam.
+                let backingCoverage = Interpolation.smoothstep(0.01, 0.10, ownership)
 
-                let weights = Self.underpaintWeights(x: sourceX, y: sourceY, plan: plan)
+                let weights = Self.underpaintWeights(
+                    x: sourceX,
+                    y: sourceY,
+                    plan: plan,
+                    envelope: envelope
+                )
                 guard weights.collar > 0.001 || weights.side > 0.001 else {
-                    body.setRGBA(x: x, y: y, .zero)
+                    body.setRGBA(x: x, y: y, originalBodyPixel * (1 - backingCoverage))
                     continue
                 }
 
@@ -205,7 +306,7 @@ public enum LayerFactory {
                     weights.side * mask
                 )
                 guard repairAlpha > 0.01 else {
-                    body.setRGBA(x: x, y: y, .zero)
+                    body.setRGBA(x: x, y: y, originalBodyPixel * (1 - backingCoverage))
                     continue
                 }
 
@@ -220,10 +321,11 @@ public enum LayerFactory {
                 } else {
                     generatedColor = nil
                 }
+                let repaired = premultiplied(generatedColor ?? fallbackColor, alpha: repairAlpha)
                 body.setRGBA(
                     x: x,
                     y: y,
-                    premultiplied(generatedColor ?? fallbackColor, alpha: repairAlpha)
+                    originalBodyPixel + (repaired - originalBodyPixel) * backingCoverage
                 )
             }
         }
@@ -232,40 +334,23 @@ public enum LayerFactory {
         var head = source.cropped(to: plan.headRect)
         let headOriginX = max(0, Int(plan.headRect.minX))
         let headOriginY = max(0, Int(plan.headRect.minY))
-        let horizontalGutterColumns = max(2, min(6, head.width / 60))
         for y in 0..<head.height {
             let sourceY = headOriginY + y
             for x in 0..<head.width {
                 let sourceX = headOriginX + x
-                if sourceY >= neckY {
+                let ownership = headProfile.ownershipWeight(
+                    x: CGFloat(sourceX),
+                    y: CGFloat(sourceY)
+                )
+                if ownership <= 0.001 {
                     head.setRGBA(x: x, y: y, .zero)
                     continue
                 }
                 let mask = maskValue(x: sourceX, y: sourceY)
-                if mask <= 0.02 {
-                    head.setRGBA(x: x, y: y, .zero)
-                } else if mask < 0.98 {
-                    head.scaleAlpha(x: x, y: y, by: mask)
+                capAlpha(&head, x: x, y: y, to: mask)
+                if ownership < 0.999 {
+                    head.scaleAlpha(x: x, y: y, by: ownership)
                 }
-                let edgeDistance = Float(min(x, head.width - 1 - x))
-                let edgeFade = Interpolation.smoothstep(
-                    0,
-                    Float(horizontalGutterColumns),
-                    edgeDistance
-                )
-                if edgeFade < 1 {
-                    head.scaleAlpha(x: x, y: y, by: edgeFade)
-                }
-            }
-        }
-        // Soften the neck cut line slightly (the collar fill sits underneath).
-        let featherRows = max(2, head.height / 50)
-        for row in 0..<featherRows {
-            let y = head.height - 1 - row
-            guard y >= 0 else { break }
-            let factor = 0.35 + 0.65 * Float(row) / Float(featherRows)
-            for x in 0..<head.width {
-                head.scaleAlpha(x: x, y: y, by: factor)
             }
         }
 
@@ -283,15 +368,18 @@ public enum LayerFactory {
             for x in 0..<neckSeam.width {
                 let u = neckSeam.width > 1 ? Float(x) / Float(neckSeam.width - 1) : 0
                 let subject = maskValue(x: seamOriginX + x, y: seamOriginY + y)
+                let curvedBand = headProfile.seamWeight(
+                    x: CGFloat(seamOriginX + x),
+                    y: CGFloat(seamOriginY + y)
+                )
                 let edgeFade = Interpolation.smoothstep(0, 0.06, u)
                     * Interpolation.smoothstep(0, 0.06, 1 - u)
                     * Interpolation.smoothstep(0, 0.10, v)
                     * Interpolation.smoothstep(0, 0.10, 1 - v)
-                let factor = min(subject, edgeFade)
-                if factor <= 0.02 {
-                    neckSeam.setRGBA(x: x, y: y, .zero)
-                } else if factor < 0.98 {
-                    neckSeam.scaleAlpha(x: x, y: y, by: factor)
+                capAlpha(&neckSeam, x: x, y: y, to: subject)
+                let edgeFactor = edgeFade * curvedBand
+                if edgeFactor < 1 {
+                    neckSeam.scaleAlpha(x: x, y: y, by: edgeFactor)
                 }
             }
         }
@@ -347,9 +435,56 @@ public enum LayerFactory {
                         * Interpolation.smoothstep(0, feather, 1 - u)
                         * Interpolation.smoothstep(0, feather, v)
                         * Interpolation.smoothstep(0, feather, 1 - v)
-                    let factor = min(mask, edgeFade)
-                    if factor < 1 {
-                        layer.scaleAlpha(x: x, y: y, by: factor)
+                    capAlpha(&layer, x: x, y: y, to: mask)
+                    if edgeFade < 1 {
+                        layer.scaleAlpha(x: x, y: y, by: edgeFade)
+                    }
+                }
+            }
+            return layer
+        }
+
+        /// Builds a dark, filled oral cavity in the lower center of the mouth
+        /// crop. The closed keyform compresses this region to a lip line; open
+        /// keyforms reveal it without requiring a second authored texture.
+        func synthesizedMouthLayer() -> Bitmap {
+            var layer = featureLayer(rect: plan.mouthRect, feather: 0.2)
+            guard layer.width >= 4, layer.height >= 4 else { return layer }
+            var cavity = Bitmap(width: layer.width, height: layer.height)
+            let center = SIMD2(Float(layer.width) * 0.5, Float(layer.height) * 0.64)
+            let radius = SIMD2(
+                max(2, Float(layer.width) * 0.34),
+                max(2, Float(layer.height) * 0.27)
+            )
+            let dark = SIMD4<Float>(0.10, 0.018, 0.035, 0.96)
+            for y in 0..<cavity.height {
+                for x in 0..<cavity.width {
+                    let dx = (Float(x) - center.x) / radius.x
+                    let dy = (Float(y) - center.y) / radius.y
+                    let distance = dx * dx + dy * dy
+                    if distance >= 0.68, distance <= 1 {
+                        cavity.setRGBA(x: x, y: y, dark)
+                    }
+                }
+            }
+            HoleFiller.fillHole(
+                in: &cavity,
+                region: CGRect(x: 0, y: 0, width: cavity.width, height: cavity.height)
+            ) { x, y in
+                let dx = (Float(x) - center.x) / radius.x
+                let dy = (Float(y) - center.y) / radius.y
+                return dx * dx + dy * dy < 0.68
+            }
+            for y in 0..<layer.height {
+                for x in 0..<layer.width {
+                    let replacement = cavity.rgba(x: x, y: y)
+                    guard replacement.w > 0.01 else { continue }
+                    let dx = (Float(x) - center.x) / radius.x
+                    let dy = (Float(y) - center.y) / radius.y
+                    // Preserve the source upper lip while replacing the region
+                    // that becomes visible only as the lower mesh opens.
+                    if dx * dx + dy * dy <= 1, Float(y) >= center.y - radius.y * 0.35 {
+                        layer.setRGBA(x: x, y: y, replacement)
                     }
                 }
             }
@@ -362,7 +497,7 @@ public enum LayerFactory {
             head: head,
             eyeLeft: featureLayer(rect: plan.eyeLeftRect, feather: 0.16),
             eyeRight: featureLayer(rect: plan.eyeRightRect, feather: 0.16),
-            mouth: featureLayer(rect: plan.mouthRect, feather: 0.2)
+            mouth: synthesizedMouthLayer()
         )
     }
 
@@ -378,6 +513,20 @@ public enum LayerFactory {
         y: Int,
         plan: PartPlan
     ) -> (collar: Float, side: Float) {
+        underpaintWeights(
+            x: x,
+            y: y,
+            plan: plan,
+            envelope: underpaintEnvelope(for: plan)
+        )
+    }
+
+    static func underpaintWeights(
+        x: Int,
+        y: Int,
+        plan: PartPlan,
+        envelope: HeadDisocclusionEnvelope
+    ) -> (collar: Float, side: Float) {
         let px = Float(x)
         let py = Float(y)
         let minX = Float(plan.headRect.minX)
@@ -389,7 +538,6 @@ public enum LayerFactory {
         }
 
         let headWidth = max(1, maxX - minX)
-        let envelope = underpaintEnvelope(for: plan)
         let edgeDistance = min(px - minX, maxX - px)
         let side: Float
         if edgeDistance <= envelope.horizontalOpaqueDepth {

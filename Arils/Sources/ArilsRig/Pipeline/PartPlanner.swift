@@ -8,8 +8,8 @@ public struct PartPlan: Sendable, Equatable {
     public var imageHeight: Int
     /// Bounding box of the subject mask.
     public var subjectRect: CGRect
-    /// Hair-top to neck; `headRect.maxY` is the neck line where the head layer
-    /// is cut from the body layer.
+    /// Human/estimator supplied search region for the head. The final head/body
+    /// ownership is the curved `HeadRegionProfile`, not this rectangle itself.
     public var headRect: CGRect
     public var eyeLeftRect: CGRect
     public var eyeRightRect: CGRect
@@ -82,6 +82,41 @@ public enum PartPlanner {
                 height: subjectRect.height * 0.45
             )
         }
+
+        // A reviewer draws rectangles, and may leave the chin or hairline just
+        // outside the box. Treat the box as an ROI: extend only toward nearby
+        // anatomy implied by the confirmed eyes/mouth. Extra pixels are safe
+        // because LayerFactory later intersects the curved ownership profile
+        // with the real subject mask.
+        let eyeY = (layout.eyeLeftRect.midY + layout.eyeRightRect.midY) / 2
+        let eyeAxisX = (layout.eyeLeftRect.midX + layout.eyeRightRect.midX) / 2
+        let eyeSeparation = abs(layout.eyeRightRect.midX - layout.eyeLeftRect.midX)
+        let eyeToMouth = max(2, layout.mouthRect.midY - eyeY)
+        let maximumXExtension = headRect.width * 0.10
+        let maximumYExtension = headRect.height * 0.14
+        let desiredHalfWidth = max(eyeSeparation * 1.05, layout.mouthRect.width * 2.0)
+        let desiredTop = eyeY - max(eyeToMouth * 1.65, eyeSeparation * 0.62)
+        let desiredBottom = layout.mouthRect.maxY + max(eyeToMouth * 0.68, headRect.height * 0.06)
+        let expanded = CGRect(
+            x: min(headRect.minX, max(headRect.minX - maximumXExtension, eyeAxisX - desiredHalfWidth)),
+            y: min(headRect.minY, max(headRect.minY - maximumYExtension, desiredTop)),
+            width: 0,
+            height: 0
+        )
+        let expandedMaxX = max(
+            headRect.maxX,
+            min(headRect.maxX + maximumXExtension, eyeAxisX + desiredHalfWidth)
+        )
+        let expandedMaxY = max(
+            headRect.maxY,
+            min(headRect.maxY + maximumYExtension, desiredBottom)
+        )
+        headRect = CGRect(
+            x: expanded.minX,
+            y: expanded.minY,
+            width: expandedMaxX - expanded.minX,
+            height: expandedMaxY - expanded.minY
+        ).intersection(imageRect)
 
         // Features must stay inside the head cut so they inherit its motion
         // without poking past the layer edge.

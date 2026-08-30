@@ -134,8 +134,8 @@ public struct QualityAvatarArchive: Codable, Sendable {
     public var sideDirection: QualitySideDirection
     public var registration: QualityViewRegistration
     public var assessment: QualityPairAssessment
-    /// Saved user choice. Missing in legacy Quality archives, which default
-    /// to the newer hybrid depth presentation.
+    /// Saved user choice. Archives that predate this field retain their
+    /// original 2D cross-fade instead of silently changing visual behavior.
     public var preferredPresentationMode: QualityPresentationMode
 
     public init(
@@ -171,7 +171,7 @@ public struct QualityAvatarArchive: Codable, Sendable {
         preferredPresentationMode = try container.decodeIfPresent(
             QualityPresentationMode.self,
             forKey: .preferredPresentationMode
-        ) ?? .threeD
+        ) ?? .twoD
     }
 
     public func data() throws -> Data {

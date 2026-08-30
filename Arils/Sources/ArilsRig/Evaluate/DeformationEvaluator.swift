@@ -104,8 +104,14 @@ public struct DeformationEvaluator: Sendable {
 
             var vertices = [SIMD2<Float>]()
             vertices.reserveCapacity(part.mesh.vertexCount)
-            for rest in part.mesh.vertices {
-                let warped = rest + warpDisplacement(of: part, at: rest, parameters: parameters)
+            for (vertexIndex, rest) in part.mesh.vertices.enumerated() {
+                let warped = rest
+                    + warpDisplacement(of: part, at: rest, parameters: parameters)
+                    + keyformDisplacement(
+                        of: part,
+                        vertexIndex: vertexIndex,
+                        parameters: parameters
+                    )
                 vertices.append(apply(world, warped) + inherited)
             }
             result[part.id] = vertices
@@ -115,8 +121,19 @@ public struct DeformationEvaluator: Sendable {
 
     /// Deviation of a parameter from its rig default (0 for unknown parameters).
     private func deviation(_ id: ParameterID, _ parameters: [ParameterID: Float]) -> Float {
-        guard let value = parameters[id] else { return 0 }
-        return value - (defaultsByParameter[id] ?? 0)
+        let fallback = defaultsByParameter[id] ?? 0
+        guard fallback.isFinite,
+              let value = parameters[id],
+              value.isFinite else { return 0 }
+        let result = value - fallback
+        return result.isFinite ? result : 0
+    }
+
+    private func parameterValue(_ id: ParameterID, _ parameters: [ParameterID: Float]) -> Float {
+        let fallback = defaultsByParameter[id] ?? 0
+        guard fallback.isFinite else { return 0 }
+        guard let value = parameters[id], value.isFinite else { return fallback }
+        return value
     }
 
     // MARK: - Affine ops
@@ -158,7 +175,7 @@ public struct DeformationEvaluator: Sendable {
                 let pivotImage = pivotInImage(pivot, part: part)
                 matrix = aboutPivot(pivotImage, scale(SIMD2(1 + gainX * dev, 1 + gainY * dev))) * matrix
 
-            case .rotate3D, .perspectiveShift, .regionSway:
+            case .rotate3D, .perspectiveShift, .regionSway, .warpKeyform:
                 continue
             }
         }
@@ -245,11 +262,123 @@ public struct DeformationEvaluator: Sendable {
                     displacement.y += gain * dev * height * weight
                 }
 
+            case .warpKeyform:
+                continue
+
             case .rotate, .rotate3D, .scale:
                 continue
             }
         }
         return displacement
+    }
+
+    private func keyformDisplacement(
+        of part: AvatarPart,
+        vertexIndex: Int,
+        parameters: [ParameterID: Float]
+    ) -> SIMD2<Float> {
+        var displacement = SIMD2<Float>.zero
+        for operation in part.deformations {
+            guard case let .warpKeyform(parameterX, parameterY, keys) = operation,
+                  !keys.isEmpty else { continue }
+            let x = parameterValue(parameterX, parameters)
+            let y = parameterValue(parameterY, parameters)
+            displacement += Self.keyformOffset(
+                keys: keys,
+                x: x,
+                y: y,
+                vertexIndex: vertexIndex
+            )
+        }
+        return displacement
+    }
+
+    private static func keyformOffset(
+        keys: [WarpKeyformKey],
+        x: Float,
+        y: Float,
+        vertexIndex: Int
+    ) -> SIMD2<Float> {
+        let valid = keys.filter { vertexIndex < $0.vertexOffsets.count }
+        guard !valid.isEmpty else { return .zero }
+        if let exact = valid.min(by: {
+            squaredDistance($0, x: x, y: y) < squaredDistance($1, x: x, y: y)
+        }), squaredDistance(exact, x: x, y: y) < 1e-10 {
+            return exact.vertexOffsets[vertexIndex]
+        }
+
+        let xs = Array(Set(valid.map(\.parameterXValue))).sorted()
+        let ys = Array(Set(valid.map(\.parameterYValue))).sorted()
+        func hasKey(_ keyX: Float, _ keyY: Float) -> Bool {
+            valid.contains {
+                abs($0.parameterXValue - keyX) < 1e-6
+                    && abs($0.parameterYValue - keyY) < 1e-6
+            }
+        }
+        var completeCells: [(Float, Float, Float, Float)] = []
+        for candidateX0 in xs where candidateX0 <= x {
+            for candidateX1 in xs where candidateX1 >= x {
+                for candidateY0 in ys where candidateY0 <= y {
+                    for candidateY1 in ys where candidateY1 >= y {
+                        if hasKey(candidateX0, candidateY0),
+                           hasKey(candidateX1, candidateY0),
+                           hasKey(candidateX0, candidateY1),
+                           hasKey(candidateX1, candidateY1) {
+                            completeCells.append((
+                                candidateX0,
+                                candidateX1,
+                                candidateY0,
+                                candidateY1
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+        let cell = completeCells.min { lhs, rhs in
+            let lhsArea = max(1e-6, lhs.1 - lhs.0) * max(1e-6, lhs.3 - lhs.2)
+            let rhsArea = max(1e-6, rhs.1 - rhs.0) * max(1e-6, rhs.3 - rhs.2)
+            return lhsArea < rhsArea
+        }
+        let x0 = cell?.0 ?? xs.last(where: { $0 <= x }) ?? xs.first!
+        let x1 = cell?.1 ?? xs.first(where: { $0 >= x }) ?? xs.last!
+        let y0 = cell?.2 ?? ys.last(where: { $0 <= y }) ?? ys.first!
+        let y1 = cell?.3 ?? ys.first(where: { $0 >= y }) ?? ys.last!
+        let tx = x1 == x0 ? 0 : min(max((x - x0) / (x1 - x0), 0), 1)
+        let ty = y1 == y0 ? 0 : min(max((y - y0) / (y1 - y0), 0), 1)
+
+        func offset(at keyX: Float, _ keyY: Float) -> SIMD2<Float> {
+            if let key = valid.first(where: {
+                abs($0.parameterXValue - keyX) < 1e-6
+                    && abs($0.parameterYValue - keyY) < 1e-6
+            }) {
+                return key.vertexOffsets[vertexIndex]
+            }
+            let nearest = valid.min {
+                let left = ($0.parameterXValue - keyX) * ($0.parameterXValue - keyX)
+                    + ($0.parameterYValue - keyY) * ($0.parameterYValue - keyY)
+                let right = ($1.parameterXValue - keyX) * ($1.parameterXValue - keyX)
+                    + ($1.parameterYValue - keyY) * ($1.parameterYValue - keyY)
+                return left < right
+            }!
+            return nearest.vertexOffsets[vertexIndex]
+        }
+
+        let top = offset(at: x0, y0)
+            + (offset(at: x1, y0) - offset(at: x0, y0)) * tx
+        let bottom = offset(at: x0, y1)
+            + (offset(at: x1, y1) - offset(at: x0, y1)) * tx
+        return top + (bottom - top) * ty
+    }
+
+    private static func squaredDistance(
+        _ key: WarpKeyformKey,
+        x: Float,
+        y: Float
+    ) -> Float {
+        let dx = key.parameterXValue - x
+        let dy = key.parameterYValue - y
+        return dx * dx + dy * dy
     }
 
     private func isBoundedHeadPitchTranslation(

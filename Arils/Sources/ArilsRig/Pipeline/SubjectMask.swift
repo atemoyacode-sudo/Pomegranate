@@ -10,13 +10,21 @@ import Vision
 /// `@unchecked Sendable`: `CGImage` is immutable, so read-only sharing is safe.
 public struct AnalysisContext: @unchecked Sendable {
     public let originalImage: CGImage
+    /// Already-decoded original pixels when the pipeline owns them. Mask
+    /// providers use this to avoid decoding the same `CGImage` a second time.
+    public let originalBitmap: Bitmap?
     /// Downscaled working copy (longest side ~256 px) — all heuristics run here.
     public let analysis: Bitmap
     /// Multiply analysis coordinates by this to get original-image pixels.
     public let scaleToOriginal: CGFloat
 
-    public init(originalImage: CGImage, analysis: Bitmap) {
+    public init(
+        originalImage: CGImage,
+        analysis: Bitmap,
+        originalBitmap: Bitmap? = nil
+    ) {
         self.originalImage = originalImage
+        self.originalBitmap = originalBitmap
         self.analysis = analysis
         self.scaleToOriginal = analysis.width > 0
             ? CGFloat(originalImage.width) / CGFloat(analysis.width)
@@ -24,17 +32,56 @@ public struct AnalysisContext: @unchecked Sendable {
     }
 }
 
-/// Produces a soft subject mask (1 = character, 0 = background) at analysis
-/// resolution. Implementations are tried in order until one succeeds, so the
-/// segmentation algorithm is swappable without touching the pipeline.
+/// The two mask resolutions used by auto-rigging.
+///
+/// `analysis` stays small for connected components and face heuristics.
+/// `extraction` matches the original image exactly so texture alpha is never
+/// reconstructed from the analysis bitmap.
+public struct SubjectMaskSet: Sendable {
+    public var analysis: FloatPlane
+    public var extraction: FloatPlane
+
+    public init(analysis: FloatPlane, extraction: FloatPlane) {
+        self.analysis = analysis
+        self.extraction = extraction
+    }
+}
+
+/// Produces a soft subject mask (1 = character, 0 = background).
+/// Implementations are tried in order until one succeeds, so the segmentation
+/// algorithm is swappable without touching the pipeline.
 public protocol SubjectMaskProviding: Sendable {
+    /// Legacy analysis-resolution entry point. Existing custom providers keep
+    /// source compatibility; the default `masks(for:)` implementation expands
+    /// this result for extraction.
     func mask(for context: AnalysisContext) async -> FloatPlane?
+
+    /// Returns both the cheap analysis mask and the original-resolution mask
+    /// used to cut textures. Implementations that already have a full-size
+    /// result should override this to avoid throwing that information away.
+    func masks(for context: AnalysisContext) async -> SubjectMaskSet?
 
     /// True when partial mask values are real coverage (an actual alpha
     /// channel). False for estimated masks (Vision segmentation), whose soft
     /// edges include background pixels — layer extraction then sharpens the
     /// edge so an opaque background doesn't fringe the character.
     var isAuthoritativeAlpha: Bool { get }
+}
+
+public extension SubjectMaskProviding {
+    func masks(for context: AnalysisContext) async -> SubjectMaskSet? {
+        guard let analysis = await mask(for: context) else { return nil }
+        return SubjectMaskSet(
+            analysis: analysis.resized(
+                width: context.analysis.width,
+                height: context.analysis.height
+            ),
+            extraction: analysis.resized(
+                width: context.originalImage.width,
+                height: context.originalImage.height
+            )
+        )
+    }
 }
 
 /// Uses the image's own alpha channel — the best possible mask when the user
@@ -49,14 +96,32 @@ public struct AlphaSubjectMaskProvider: SubjectMaskProviding {
     public init() {}
 
     public func mask(for context: AnalysisContext) async -> FloatPlane? {
-        let plane = context.analysis.alphaPlane()
+        await masks(for: context)?.analysis
+    }
+
+    public func masks(for context: AnalysisContext) async -> SubjectMaskSet? {
+        let analysisPlane = context.analysis.alphaPlane()
+        let extractionPlane: FloatPlane
+        if let original = context.originalBitmap {
+            extractionPlane = original.alphaPlane()
+        } else if let original = Bitmap(image: context.originalImage) {
+            extractionPlane = original.alphaPlane()
+        } else {
+            return nil
+        }
+
+        // Provider selection must use the same original-resolution evidence
+        // that will cut the texture. A narrow transparent border or a field of
+        // fine hair gaps can disappear in the 256 px analysis bitmap; deciding
+        // from that downsample would incorrectly discard an exact PNG alpha
+        // channel and fall through to an estimated mask.
         var transparent = 0
-        for value in plane.values where value < 0.1 {
+        for value in extractionPlane.values where value < 0.1 {
             transparent += 1
         }
-        let fraction = Float(transparent) / Float(max(1, plane.values.count))
+        let fraction = Float(transparent) / Float(max(1, extractionPlane.values.count))
         guard fraction >= Self.minimumTransparentFraction else { return nil }
-        return plane
+        return SubjectMaskSet(analysis: analysisPlane, extraction: extractionPlane)
     }
 }
 
@@ -67,6 +132,10 @@ public struct VisionSubjectMaskProvider: SubjectMaskProviding {
     public init() {}
 
     public func mask(for context: AnalysisContext) async -> FloatPlane? {
+        await masks(for: context)?.analysis
+    }
+
+    public func masks(for context: AnalysisContext) async -> SubjectMaskSet? {
         let request = VNGenerateForegroundInstanceMaskRequest()
         let handler = VNImageRequestHandler(cgImage: context.originalImage, options: [:])
         do {
@@ -84,7 +153,20 @@ public struct VisionSubjectMaskProvider: SubjectMaskProviding {
         } catch {
             return nil
         }
-        return Self.plane(from: pixelBuffer, targetWidth: context.analysis.width, targetHeight: context.analysis.height)
+        guard let extraction = Self.plane(
+            from: pixelBuffer,
+            targetWidth: context.originalImage.width,
+            targetHeight: context.originalImage.height
+        ) else {
+            return nil
+        }
+        return SubjectMaskSet(
+            analysis: extraction.resized(
+                width: context.analysis.width,
+                height: context.analysis.height
+            ),
+            extraction: extraction
+        )
     }
 
     static func plane(from pixelBuffer: CVPixelBuffer, targetWidth: Int, targetHeight: Int) -> FloatPlane? {
@@ -140,6 +222,31 @@ public struct BorderBackgroundSubjectMaskProvider: SubjectMaskProviding {
     public init() {}
 
     public func mask(for context: AnalysisContext) async -> FloatPlane? {
+        analysisMask(for: context)
+    }
+
+    public func masks(for context: AnalysisContext) async -> SubjectMaskSet? {
+        guard let analysis = analysisMask(for: context) else { return nil }
+        let extraction: FloatPlane
+        if let original = context.originalBitmap {
+            extraction = SubjectMaskResampling.guidedUpsampled(
+                analysis,
+                lowResolutionGuide: context.analysis,
+                fullResolutionGuide: original
+            )
+        } else if let original = Bitmap(image: context.originalImage) {
+            extraction = SubjectMaskResampling.guidedUpsampled(
+                analysis,
+                lowResolutionGuide: context.analysis,
+                fullResolutionGuide: original
+            )
+        } else {
+            return nil
+        }
+        return SubjectMaskSet(analysis: analysis, extraction: extraction)
+    }
+
+    private func analysisMask(for context: AnalysisContext) -> FloatPlane? {
         let bitmap = context.analysis
         guard bitmap.width >= 8, bitmap.height >= 8 else { return nil }
 
@@ -237,5 +344,119 @@ public struct FullFrameSubjectMaskProvider: SubjectMaskProviding {
 
     public func mask(for context: AnalysisContext) async -> FloatPlane? {
         FloatPlane(width: context.analysis.width, height: context.analysis.height, fill: 1)
+    }
+
+    public func masks(for context: AnalysisContext) async -> SubjectMaskSet? {
+        SubjectMaskSet(
+            analysis: FloatPlane(
+                width: context.analysis.width,
+                height: context.analysis.height,
+                fill: 1
+            ),
+            extraction: FloatPlane(
+                width: context.originalImage.width,
+                height: context.originalImage.height,
+                fill: 1
+            )
+        )
+    }
+}
+
+/// Shared mask resampling. The guided path only spends bilateral work in the
+/// fractional transition band; unambiguous interior/background pixels remain a
+/// cheap bilinear copy even for multi-megapixel illustrations.
+enum SubjectMaskResampling {
+    /// Joint-bilateral upsampling for the flat-background fallback. The
+    /// low-resolution flood decides topology; original-resolution color edges
+    /// steer its fractional boundary back onto the source silhouette.
+    static func guidedUpsampled(
+        _ source: FloatPlane,
+        lowResolutionGuide: Bitmap,
+        fullResolutionGuide: Bitmap
+    ) -> FloatPlane {
+        let width = fullResolutionGuide.width
+        let height = fullResolutionGuide.height
+        guard width > 0, height > 0, source.width > 0, source.height > 0 else {
+            return FloatPlane(width: 0, height: 0)
+        }
+        guard source.width != width || source.height != height else { return source }
+        guard lowResolutionGuide.width == source.width,
+              lowResolutionGuide.height == source.height else {
+            return source.resized(width: width, height: height)
+        }
+
+        var result = source.resized(width: width, height: height)
+        let radius = 2
+        let spatialSigma: Float = 1.15
+        let inverseSpatialVariance = 1 / (2 * spatialSigma * spatialSigma)
+        let rangeSigma: Float = 0.12
+        let inverseRangeVariance = 1 / (2 * rangeSigma * rangeSigma)
+        var boundarySupport = FloatPlane(width: source.width, height: source.height)
+        for y in 0..<source.height {
+            for x in 0..<source.width {
+                var minimum = source[x, y]
+                var maximum = minimum
+                for offsetY in -radius...radius {
+                    let sampleY = min(max(y + offsetY, 0), source.height - 1)
+                    for offsetX in -radius...radius {
+                        let sampleX = min(max(x + offsetX, 0), source.width - 1)
+                        let value = source[sampleX, sampleY]
+                        minimum = min(minimum, value)
+                        maximum = max(maximum, value)
+                    }
+                }
+                if maximum - minimum > 0.001 {
+                    boundarySupport[x, y] = 1
+                }
+            }
+        }
+
+        func straightRGB(_ bitmap: Bitmap, x: Int, y: Int) -> SIMD3<Float> {
+            let pixel = bitmap.rgba(x: x, y: y)
+            guard pixel.w > 0.001 else { return .zero }
+            return SIMD3(pixel.x, pixel.y, pixel.z) / pixel.w
+        }
+
+        for y in 0..<height {
+            let v = height > 1 ? Float(y) / Float(height - 1) : 0
+            let lowY = v * Float(source.height - 1)
+            let centerY = Int(lowY.rounded())
+            for x in 0..<width {
+                let baseline = result[x, y]
+
+                let u = width > 1 ? Float(x) / Float(width - 1) : 0
+                let lowX = u * Float(source.width - 1)
+                let centerX = Int(lowX.rounded())
+                if baseline <= 0.001 || baseline >= 0.999 {
+                    guard boundarySupport[centerX, centerY] > 0 else { continue }
+                }
+                let targetColor = straightRGB(fullResolutionGuide, x: x, y: y)
+                var weightedMask: Float = 0
+                var totalWeight: Float = 0
+
+                for offsetY in -radius...radius {
+                    let sampleY = min(max(centerY + offsetY, 0), source.height - 1)
+                    for offsetX in -radius...radius {
+                        let sampleX = min(max(centerX + offsetX, 0), source.width - 1)
+                        let dx = Float(sampleX) - lowX
+                        let dy = Float(sampleY) - lowY
+                        let spatialWeight = exp(-(dx * dx + dy * dy) * inverseSpatialVariance)
+                        let colorDelta = straightRGB(
+                            lowResolutionGuide,
+                            x: sampleX,
+                            y: sampleY
+                        ) - targetColor
+                        let rangeWeight = exp(-simd_dot(colorDelta, colorDelta) * inverseRangeVariance)
+                        let weight = spatialWeight * rangeWeight
+                        weightedMask += source[sampleX, sampleY] * weight
+                        totalWeight += weight
+                    }
+                }
+                if totalWeight > 0.000_001 {
+                    result[x, y] = min(max(weightedMask / totalWeight, 0), 1)
+                }
+            }
+        }
+        return result
     }
 }

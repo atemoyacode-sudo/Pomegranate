@@ -85,12 +85,16 @@ public struct AnimeFaceEstimator: FaceLayoutEstimating {
         let representativeWidth = nonemptyWidths.isEmpty ? 1 : nonemptyWidths[representativeIndex]
         let subjectAspect = Float(subjectHeight) / max(1, representativeWidth)
         // In a tall full-body illustration, long hair often covers the real
-        // neck and creates a much stronger pinch near the waist. Do not let a
-        // late hair/torso pinch redefine the entire upper body as the head.
-        // Bust crops and compact/chibi drawings keep the original 60% search.
-        let isTallFullBody = subjectAspect >= 2.2
-        let neckSearchEndFraction: Float = isTallFullBody ? 0.38 : 0.60
-        let fallbackHeadFraction: Float = isTallFullBody ? 0.32 : 0.45
+        // neck and creates a much stronger pinch near the waist. Blend toward
+        // the earlier search range instead of switching four geometry
+        // constants at aspect 2.2: tiny crop/resample changes around that
+        // boundary must not move the eye band by several percent at once.
+        let fullBodyBlend = Self.fullBodyBlend(forSubjectAspect: subjectAspect)
+        func blend(_ compact: Float, _ fullBody: Float) -> Float {
+            compact + (fullBody - compact) * fullBodyBlend
+        }
+        let neckSearchEndFraction = blend(0.60, 0.38)
+        let fallbackHeadFraction = blend(0.45, 0.32)
         let searchTop = topRow + Int(0.15 * Float(subjectHeight))
         let searchBottom = topRow + Int(neckSearchEndFraction * Float(subjectHeight))
         var neckY = -1
@@ -166,15 +170,21 @@ public struct AnimeFaceEstimator: FaceLayoutEstimating {
         }
 
         // --- 5. Eyes: symmetric high-contrast blobs in the eye band ---------
-        let headH = Float(headRect.height)
-        let headW = Float(headRect.width)
+        let silhouetteHeadH = Float(headRect.height)
+        let silhouetteHeadW = Float(headRect.width)
+        // First pass uses the silhouette-derived ROI. Once a reliable eye pair
+        // exists, these are reduced to a face-scale estimate and the local eye
+        // refinement plus mouth search run again on that scale. `headRect`
+        // itself remains the hair/neck search region returned to the pipeline.
+        var featureHeadH = silhouetteHeadH
+        var featureHeadW = silhouetteHeadW
         // Clamp both ends so a head touching the frame bottom can't form an
         // invalid ClosedRange below.
-        let eyeBandTopFraction: Float = isTallFullBody ? 0.34 : 0.40
-        let eyeBandBottomFraction: Float = isTallFullBody ? 0.70 : 0.78
-        let eyeBandTop = min(height - 1, topRow + Int(eyeBandTopFraction * headH))
-        let eyeBandBottom = min(height - 1, topRow + Int(eyeBandBottomFraction * headH))
-        let insetX = Int(0.10 * headW)
+        let eyeBandTopFraction = blend(0.40, 0.34)
+        let eyeBandBottomFraction = blend(0.78, 0.70)
+        let eyeBandTop = min(height - 1, topRow + Int(eyeBandTopFraction * silhouetteHeadH))
+        let eyeBandBottom = min(height - 1, topRow + Int(eyeBandBottomFraction * silhouetteHeadH))
+        let insetX = Int(0.10 * silhouetteHeadW)
 
         struct Blob {
             var weight: Float = 0
@@ -221,7 +231,7 @@ public struct AnimeFaceEstimator: FaceLayoutEstimating {
                 }
             }
         }
-        let density = scorePlane.boxBlurred(radius: max(2, Int(0.05 * headW)))
+        let density = scorePlane.boxBlurred(radius: max(2, Int(0.05 * featureHeadW)))
 
         struct Peak {
             var point: SIMD2<Int>
@@ -244,7 +254,7 @@ public struct AnimeFaceEstimator: FaceLayoutEstimating {
             // Non-maximum suppression keeps one representative per compact
             // feature instead of filling the candidate list with adjacent
             // pixels from the strongest eye or highlight.
-            let suppressionRadius = max(2, 0.09 * headW)
+            let suppressionRadius = max(2, 0.09 * featureHeadW)
             var candidates: [Peak] = []
             for peak in ranked {
                 guard peak.value >= strongest.value * 0.18 else { break }
@@ -268,15 +278,21 @@ public struct AnimeFaceEstimator: FaceLayoutEstimating {
                     let right = first.point.x <= second.point.x ? second : first
                     let separation = Float(right.point.x - left.point.x)
                     let verticalDifference = abs(Float(right.point.y - left.point.y))
-                    guard separation >= 0.12 * headW,
-                          separation <= 0.62 * headW,
-                          verticalDifference <= 0.14 * headH else { continue }
+                    guard separation >= 0.12 * featureHeadW,
+                          separation <= 0.62 * featureHeadW,
+                          verticalDifference <= 0.14 * featureHeadH else { continue }
 
                     let densityScore = (left.value + right.value) / (2 * strongest.value)
-                    let heightScore = 1 - verticalDifference / max(1, 0.14 * headH)
-                    let separationScore = 1 - min(1, abs(separation - 0.30 * headW) / max(1, 0.24 * headW))
+                    let heightScore = 1 - verticalDifference / max(1, 0.14 * featureHeadH)
+                    let separationScore = 1 - min(
+                        1,
+                        abs(separation - 0.30 * featureHeadW) / max(1, 0.24 * featureHeadW)
+                    )
                     let midpoint = Float(left.point.x + right.point.x) / 2
-                    let axisScore = 1 - min(1, abs(midpoint - axisX) / max(1, 0.35 * headW))
+                    let axisScore = 1 - min(
+                        1,
+                        abs(midpoint - axisX) / max(1, 0.35 * featureHeadW)
+                    )
                     let score = densityScore * 0.45
                         + heightScore * 0.25
                         + separationScore * 0.15
@@ -293,8 +309,8 @@ public struct AnimeFaceEstimator: FaceLayoutEstimating {
 
         func bandBlob(around seed: SIMD2<Int>, xBounds: ClosedRange<Int>) -> Blob {
             var blob = Blob()
-            let radiusX = Int(0.16 * headW)
-            let radiusY = Int(0.12 * headH)
+            let radiusX = Int(0.16 * featureHeadW)
+            let radiusY = Int(0.12 * featureHeadH)
             for y in max(eyeBandTop, seed.y - radiusY)...min(eyeBandBottom, seed.y + radiusY) {
                 let minX = max(xBounds.lowerBound, seed.x - radiusX)
                 let maxX = min(xBounds.upperBound, seed.x + radiusX)
@@ -313,7 +329,9 @@ public struct AnimeFaceEstimator: FaceLayoutEstimating {
         let maskSplitX = min(columnHi, max(columnLo, Int(axisX)))
         var leftBounds = columnLo...maskSplitX
         var rightBounds = min(columnHi, maskSplitX + 1)...columnHi
+        var foundEyePeakPair = false
         if let (leftSeed, rightSeed) = bestEyePeakPair() {
+            foundEyePeakPair = true
             let splitX = (leftSeed.x + rightSeed.x) / 2
             leftBounds = columnLo...max(columnLo, splitX)
             rightBounds = min(columnHi, splitX + 1)...columnHi
@@ -360,33 +378,36 @@ public struct AnimeFaceEstimator: FaceLayoutEstimating {
 
         leftBlob = refined(
             leftBlob,
-            windowRadiusX: 0.16 * headW,
-            windowRadiusY: 0.12 * headH,
+            windowRadiusX: 0.16 * featureHeadW,
+            windowRadiusY: 0.12 * featureHeadH,
             xBounds: leftBounds
         )
         rightBlob = refined(
             rightBlob,
-            windowRadiusX: 0.16 * headW,
-            windowRadiusY: 0.12 * headH,
+            windowRadiusX: 0.16 * featureHeadW,
+            windowRadiusY: 0.12 * featureHeadH,
             xBounds: rightBounds
         )
 
         func templateEyeRect(offset: Float) -> CGRect {
             CGRect(
-                x: CGFloat(axisX + offset * headW - 0.11 * headW),
-                y: CGFloat(Float(topRow) + 0.52 * headH),
-                width: CGFloat(0.22 * headW),
-                height: CGFloat(0.13 * headH)
+                x: CGFloat(axisX + offset * featureHeadW - 0.11 * featureHeadW),
+                y: CGFloat(Float(topRow) + 0.52 * featureHeadH),
+                width: CGFloat(0.22 * featureHeadW),
+                height: CGFloat(0.13 * featureHeadH)
             )
         }
 
         func eyeRect(from blob: Blob, fallbackOffset: Float) -> (CGRect, Float) {
-            let minWidth = 0.09 * headW
-            let maxWidth = 0.24 * headW
+            let minWidth = 0.09 * featureHeadW
+            let maxWidth = 0.24 * featureHeadW
             let normalizedWeight = blob.weight / evidenceAreaScale
             if normalizedWeight > 0.5 {
                 let eyeWidth = Interpolation.clamp(blob.spreadX * 2.8, minWidth...maxWidth)
-                let eyeHeight = Interpolation.clamp(blob.spreadY * 2.8, 0.06 * headH...0.15 * headH)
+                let eyeHeight = Interpolation.clamp(
+                    blob.spreadY * 2.8,
+                    0.06 * featureHeadH...0.15 * featureHeadH
+                )
                 let rect = CGRect(
                     x: CGFloat(blob.centerX - eyeWidth / 2),
                     y: CGFloat(blob.centerY - eyeHeight / 2),
@@ -404,14 +425,16 @@ public struct AnimeFaceEstimator: FaceLayoutEstimating {
 
         // Sanity: eyes should sit at a similar height and not overlap the axis
         // by much; otherwise fall back to symmetric placement of the better eye.
-        let verticalMismatch = abs(eyeLeft.midY - eyeRight.midY)
-        if verticalMismatch > CGFloat(0.14 * headH) {
-            if eyeLeftConfidence >= eyeRightConfidence {
-                eyeRight.origin.y = eyeLeft.origin.y
-                eyeRightConfidence *= 0.7
-            } else {
-                eyeLeft.origin.y = eyeRight.origin.y
-                eyeLeftConfidence *= 0.7
+        func alignEyeHeightsIfNeeded() {
+            let verticalMismatch = abs(eyeLeft.midY - eyeRight.midY)
+            if verticalMismatch > CGFloat(0.14 * featureHeadH) {
+                if eyeLeftConfidence >= eyeRightConfidence {
+                    eyeRight.origin.y = eyeLeft.origin.y
+                    eyeRightConfidence *= 0.7
+                } else {
+                    eyeLeft.origin.y = eyeRight.origin.y
+                    eyeLeftConfidence *= 0.7
+                }
             }
         }
 
@@ -419,17 +442,65 @@ public struct AnimeFaceEstimator: FaceLayoutEstimating {
         // or two highlights in one hair mass. Reject the pair unless its final
         // geometry resembles two distinct eyes. Falling back to proportions is
         // safer than cutting overlapping eye textures out of the neck or hair.
-        let horizontalSeparation = eyeRight.midX - eyeLeft.midX
-        let overlap = eyeLeft.intersection(eyeRight)
-        let smallerEyeArea = min(eyeLeft.width * eyeLeft.height, eyeRight.width * eyeRight.height)
-        let overlapRatio = overlap.isNull || smallerEyeArea <= 0
-            ? 0
-            : overlap.width * overlap.height / smallerEyeArea
-        let widthRatio = max(eyeLeft.width, eyeRight.width) / max(1, min(eyeLeft.width, eyeRight.width))
-        let pairIsPlausible = horizontalSeparation >= CGFloat(0.12 * headW)
-            && horizontalSeparation <= CGFloat(0.62 * headW)
-            && overlapRatio <= 0.08
-            && widthRatio <= 2.4
+        func eyePairIsPlausible() -> Bool {
+            let horizontalSeparation = eyeRight.midX - eyeLeft.midX
+            let overlap = eyeLeft.intersection(eyeRight)
+            let smallerEyeArea = min(eyeLeft.width * eyeLeft.height, eyeRight.width * eyeRight.height)
+            let overlapRatio = overlap.isNull || smallerEyeArea <= 0
+                ? 0
+                : overlap.width * overlap.height / smallerEyeArea
+            let widthRatio = max(eyeLeft.width, eyeRight.width) / max(1, min(eyeLeft.width, eyeRight.width))
+            return horizontalSeparation >= CGFloat(0.12 * featureHeadW)
+                && horizontalSeparation <= CGFloat(0.62 * featureHeadW)
+                && overlapRatio <= 0.08
+                && widthRatio <= 2.4
+        }
+
+        alignEyeHeightsIfNeeded()
+        var pairIsPlausible = eyePairIsPlausible()
+
+        // Pass 2: the silhouette includes hair, ribbons, or a hat, while the
+        // eye separation is a direct measurement of the face. A sufficiently
+        // supported pair lets us infer a smaller face scale, then repeat the
+        // local refinement with windows and output bounds derived from it.
+        if pairIsPlausible, foundEyePeakPair {
+            let firstPass = (eyeLeft, eyeRight, eyeLeftConfidence, eyeRightConfidence)
+            let originalFeatureScale = (featureHeadW, featureHeadH)
+            let inferred = Self.inferredFeatureScale(
+                silhouetteWidth: silhouetteHeadW,
+                silhouetteHeight: silhouetteHeadH,
+                eyeSeparation: abs(Float(eyeRight.midX - eyeLeft.midX))
+            )
+            if inferred.width < featureHeadW - 0.5 || inferred.height < featureHeadH - 0.5 {
+                featureHeadW = inferred.width
+                featureHeadH = inferred.height
+                leftBlob = refined(
+                    leftBlob,
+                    windowRadiusX: 0.16 * featureHeadW,
+                    windowRadiusY: 0.12 * featureHeadH,
+                    xBounds: leftBounds
+                )
+                rightBlob = refined(
+                    rightBlob,
+                    windowRadiusX: 0.16 * featureHeadW,
+                    windowRadiusY: 0.12 * featureHeadH,
+                    xBounds: rightBounds
+                )
+                (eyeLeft, eyeLeftConfidence) = eyeRect(from: leftBlob, fallbackOffset: -0.19)
+                (eyeRight, eyeRightConfidence) = eyeRect(from: rightBlob, fallbackOffset: 0.19)
+                alignEyeHeightsIfNeeded()
+                pairIsPlausible = eyePairIsPlausible()
+                if !pairIsPlausible {
+                    // A noisy provisional pair must not make the second pass
+                    // worse. Restore the valid silhouette-scale result.
+                    featureHeadW = originalFeatureScale.0
+                    featureHeadH = originalFeatureScale.1
+                    (eyeLeft, eyeRight, eyeLeftConfidence, eyeRightConfidence) = firstPass
+                    pairIsPlausible = true
+                }
+            }
+        }
+
         if !pairIsPlausible {
             eyeLeft = templateEyeRect(offset: -0.19)
             eyeRight = templateEyeRect(offset: 0.19)
@@ -448,50 +519,106 @@ public struct AnimeFaceEstimator: FaceLayoutEstimating {
         let eyesBottom = max(eyeLeft.maxY, eyeRight.maxY)
         let eyesMidY = Float(eyeLeft.midY + eyeRight.midY) / 2
         let eyeSeparation = abs(Float(eyeRight.midX - eyeLeft.midX))
-        // Hair, hats, and long side locks can make `headH` much larger than
-        // the actual face. Basing the vertical offset primarily on the eye
-        // separation keeps the expected mouth on the face instead of drifting
-        // down to a choker or sailor collar.
-        let mouthOffset = Interpolation.clamp(0.52 * eyeSeparation, 0.07 * headH...0.19 * headH)
+        // Hair, hats, and long side locks can make the silhouette height much
+        // larger than the actual face. Basing the vertical offset primarily on
+        // the eye separation keeps the expected mouth on the face instead of
+        // drifting down to a choker or sailor collar.
+        let mouthOffset = Interpolation.clamp(
+            0.52 * eyeSeparation,
+            0.07 * featureHeadH...0.19 * featureHeadH
+        )
         let expectedMouthY = eyesMidY + mouthOffset
-        let mouthSearchRadiusY = max(2, 0.055 * headH)
+        let mouthSearchRadiusY = max(2, 0.055 * featureHeadH)
         let mouthTop = min(
             height - 1,
-            max(Int(eyesBottom) + Int(0.01 * headH), Int(expectedMouthY - mouthSearchRadiusY))
+            max(
+                Int(eyesBottom) + Int(0.01 * featureHeadH),
+                Int(expectedMouthY - mouthSearchRadiusY)
+            )
         )
         let mouthBottom = min(
             height - 1,
-            min(topRow + Int(0.88 * headH), Int(expectedMouthY + mouthSearchRadiusY))
+            min(topRow + Int(0.88 * featureHeadH), Int(expectedMouthY + mouthSearchRadiusY))
         )
-        let mouthHalfSpan = Int(0.16 * headW)
-        func mouthFeatureScore(x: Int, y: Int) -> Float {
+        let mouthHalfSpan = Int(0.16 * featureHeadW)
+        let mouthXLo = max(0, Int(faceAxisX) - mouthHalfSpan)
+        let mouthXHi = min(width - 1, Int(faceAxisX) + mouthHalfSpan)
+        let shapeProbeHalfSpan = max(mouthHalfSpan, Int(0.40 * featureHeadW))
+        let shapeXLo = max(0, Int(faceAxisX) - shapeProbeHalfSpan)
+        let shapeXHi = min(width - 1, Int(faceAxisX) + shapeProbeHalfSpan)
+        func rawMouthFeatureScore(x: Int, y: Int) -> Float {
             let base = featureScore(x: x, y: y)
-            // A mouth in illustration art is commonly warm or saturated,
-            // while collars, chokers, and hair shadows are often merely dark.
-            // Keep some support for black line-art mouths, but stop a broad
-            // achromatic garment edge from dominating a tiny colored mouth.
+            // Color is only a weak cue. A black line-art mouth must not receive
+            // the old 0.35 multiplier while a saturated collar keeps 1.0.
             let pixel = bitmap.rgba(x: x, y: y)
             let warmth = max(0, pixel.x - max(pixel.y, pixel.z))
             let colorEvidence = max(saturation[x, y], min(1, warmth * 3))
-            return base * (0.35 + 0.65 * colorEvidence)
+            return base * (0.80 + 0.20 * colorEvidence)
         }
+        var rawMouthScorePlane = FloatPlane(width: width, height: height)
         var mouthScorePlane = FloatPlane(width: width, height: height)
         if mouthBottom > mouthTop {
             for y in mouthTop...mouthBottom {
-                for x in max(0, Int(faceAxisX) - mouthHalfSpan)...min(width - 1, Int(faceAxisX) + mouthHalfSpan) {
-                    let score = mouthFeatureScore(x: x, y: y)
-                    if score > 0.02 { mouthScorePlane[x, y] = score }
+                for x in shapeXLo...shapeXHi {
+                    let score = rawMouthFeatureScore(x: x, y: y)
+                    if score > 0.02 { rawMouthScorePlane[x, y] = score }
+                }
+            }
+
+            // Mouth lines are compact. Collar/choker/band edges often remain a
+            // single contrast ridge beyond ±0.16 face widths. Measure each
+            // horizontal run on a wider probe range and suppress the broad
+            // runs before blurring, independent of hue.
+            let broadRunStart = max(4, Int(0.32 * featureHeadW))
+            let broadRunEnd = max(broadRunStart + 1, Int(0.55 * featureHeadW))
+            for y in mouthTop...mouthBottom {
+                var x = shapeXLo
+                while x <= shapeXHi {
+                    while x <= shapeXHi, rawMouthScorePlane[x, y] <= 0.02 {
+                        x += 1
+                    }
+                    guard x <= shapeXHi else { break }
+                    let runStart = x
+                    while x <= shapeXHi, rawMouthScorePlane[x, y] > 0.02 {
+                        x += 1
+                    }
+                    let runEnd = x - 1
+                    let runLength = runEnd - runStart + 1
+                    let broadness = Interpolation.smoothstep(
+                        Float(broadRunStart),
+                        Float(broadRunEnd),
+                        Float(runLength)
+                    )
+                    let continuityWeight = 1 - 0.85 * broadness
+                    let candidateStart = max(runStart, mouthXLo)
+                    let candidateEnd = min(runEnd, mouthXHi)
+                    guard candidateEnd >= candidateStart else { continue }
+                    for candidateX in candidateStart...candidateEnd {
+                        let raw = rawMouthScorePlane[candidateX, y]
+                        let mirroredX = Int((2 * faceAxisX - Float(candidateX)).rounded())
+                        let mirrored = mirroredX >= shapeXLo && mirroredX <= shapeXHi
+                            ? rawMouthScorePlane[mirroredX, y]
+                            : 0
+                        let symmetry = min(raw, mirrored) / max(0.0001, max(raw, mirrored))
+                        let symmetryWeight = 0.72 + 0.28 * symmetry
+                        mouthScorePlane[candidateX, y] = raw
+                            * continuityWeight
+                            * symmetryWeight
+                    }
                 }
             }
         }
-        let mouthDensity = mouthScorePlane.boxBlurred(radius: max(1, Int(0.025 * headW)))
+        let mouthDensity = mouthScorePlane.boxBlurred(radius: max(1, Int(0.025 * featureHeadW)))
         var mouthSeed: SIMD2<Int>?
         var bestMouthSeedScore: Float = 0
         if mouthBottom > mouthTop {
             for y in mouthTop...mouthBottom {
                 let verticalPrior = 1 - min(1, abs(Float(y) - expectedMouthY) / mouthSearchRadiusY)
-                for x in max(0, Int(faceAxisX) - mouthHalfSpan)...min(width - 1, Int(faceAxisX) + mouthHalfSpan) {
-                    let axisPrior = 1 - min(1, abs(Float(x) - faceAxisX) / max(1, 0.20 * headW))
+                for x in mouthXLo...mouthXHi {
+                    let axisPrior = 1 - min(
+                        1,
+                        abs(Float(x) - faceAxisX) / max(1, 0.20 * featureHeadW)
+                    )
                     let score = mouthDensity[x, y]
                         * (0.10 + 0.90 * verticalPrior)
                         * (0.45 + 0.55 * axisPrior)
@@ -505,11 +632,11 @@ public struct AnimeFaceEstimator: FaceLayoutEstimating {
 
         var mouthBlob = Blob()
         if let mouthSeed {
-            let localRadiusX = max(2, Int(0.08 * headW))
-            let localRadiusY = max(2, Int(0.035 * headH))
+            let localRadiusX = max(2, Int(0.08 * featureHeadW))
+            let localRadiusY = max(2, Int(0.035 * featureHeadH))
             for y in max(mouthTop, mouthSeed.y - localRadiusY)...min(mouthBottom, mouthSeed.y + localRadiusY) {
                 for x in max(0, mouthSeed.x - localRadiusX)...min(width - 1, mouthSeed.x + localRadiusX) {
-                    let score = mouthFeatureScore(x: x, y: y)
+                    let score = mouthScorePlane[x, y]
                     guard score > 0.02 else { continue }
                     mouthBlob.accumulate(x: x, y: y, score: score)
                 }
@@ -517,20 +644,26 @@ public struct AnimeFaceEstimator: FaceLayoutEstimating {
         }
 
         var mouthConfidence: Float = 0.1
-        let fallbackMouthWidth = 0.12 * headW
-        let fallbackMouthHeight = 0.04 * headH
+        let fallbackMouthWidth = 0.12 * featureHeadW
+        let fallbackMouthHeight = 0.04 * featureHeadH
         var mouthRect = CGRect(
             x: CGFloat(faceAxisX - fallbackMouthWidth / 2),
             y: CGFloat(expectedMouthY - fallbackMouthHeight / 2),
             width: CGFloat(fallbackMouthWidth),
             height: CGFloat(fallbackMouthHeight)
         )
-        let mouthCenterIsPlausible = abs(mouthBlob.centerX - faceAxisX) <= 0.16 * headW
+        let mouthCenterIsPlausible = abs(mouthBlob.centerX - faceAxisX) <= 0.16 * featureHeadW
             && abs(mouthBlob.centerY - expectedMouthY) <= mouthSearchRadiusY * 0.85
         let normalizedMouthWeight = mouthBlob.weight / evidenceAreaScale
         if normalizedMouthWeight > 0.3, mouthCenterIsPlausible {
-            let mouthWidth = Interpolation.clamp(mouthBlob.spreadX * 2.8, 0.05 * headW...0.15 * headW)
-            let mouthHeight = Interpolation.clamp(mouthBlob.spreadY * 2.8, 0.02 * headH...0.055 * headH)
+            let mouthWidth = Interpolation.clamp(
+                mouthBlob.spreadX * 2.8,
+                0.05 * featureHeadW...0.15 * featureHeadW
+            )
+            let mouthHeight = Interpolation.clamp(
+                mouthBlob.spreadY * 2.8,
+                0.02 * featureHeadH...0.055 * featureHeadH
+            )
             mouthRect = CGRect(
                 x: CGFloat(mouthBlob.centerX - mouthWidth / 2),
                 y: CGFloat(mouthBlob.centerY - mouthHeight / 2),
@@ -552,5 +685,26 @@ public struct AnimeFaceEstimator: FaceLayoutEstimating {
             mouthRect: mouthRect,
             confidence: confidence
         ).scaled(by: context.scaleToOriginal)
+    }
+
+    static func fullBodyBlend(forSubjectAspect subjectAspect: Float) -> Float {
+        Interpolation.smoothstep(2.0, 2.4, subjectAspect)
+    }
+
+    static func inferredFeatureScale(
+        silhouetteWidth: Float,
+        silhouetteHeight: Float,
+        eyeSeparation: Float
+    ) -> (width: Float, height: Float) {
+        guard eyeSeparation > 0 else {
+            return (silhouetteWidth, silhouetteHeight)
+        }
+        // A conservative anime-face prior: the eye centers span about 38% of
+        // the visible face width, and the usable face height is slightly
+        // larger. Never enlarge the silhouette-derived search region.
+        return (
+            min(silhouetteWidth, eyeSeparation * 2.6),
+            min(silhouetteHeight, eyeSeparation * 2.8)
+        )
     }
 }

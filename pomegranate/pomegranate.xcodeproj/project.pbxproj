@@ -594,7 +594,7 @@
 /* Begin XCLocalSwiftPackageReference section */
 		A9115AA32FC5E82A00000003 /* XCLocalSwiftPackageReference "../Arils" */ = {
 			isa = XCLocalSwiftPackageReference;
-			relativePath = "../Arils";
+			relativePath = ../Arils;
 		};
 /* End XCLocalSwiftPackageReference section */
 

@@ -25,11 +25,15 @@ public struct ParameterValues: Sendable {
 
     /// Adds `delta` on top of whatever the parameter already accumulated.
     public mutating func add(_ id: ParameterID, _ delta: Float) {
-        additions[id, default: 0] += delta
+        guard delta.isFinite else { return }
+        let accumulated = (additions[id] ?? 0) + delta
+        guard accumulated.isFinite else { return }
+        additions[id] = accumulated
     }
 
     /// Replaces the parameter's base value (default stays untouched for others).
     public mutating func override(_ id: ParameterID, _ value: Float) {
+        guard value.isFinite else { return }
         overrides[id] = value
     }
 
@@ -45,12 +49,14 @@ public struct ParameterValues: Sendable {
         result.reserveCapacity(descriptors.count)
         for (id, descriptor) in descriptors {
             let base = overrides[id] ?? descriptor.defaultValue
-            result[id] = descriptor.clamp(base + (additions[id] ?? 0))
+            let combined = base + (additions[id] ?? 0)
+            result[id] = descriptor.clamp(combined.isFinite ? combined : descriptor.defaultValue)
         }
         // Parameters written without a descriptor pass through unclamped so
         // custom rigs can extend the vocabulary; they simply lose validation.
         for (id, value) in overrides where descriptors[id] == nil {
-            result[id] = value + (additions[id] ?? 0)
+            let combined = value + (additions[id] ?? 0)
+            result[id] = combined.isFinite ? combined : value
         }
         for (id, delta) in additions where descriptors[id] == nil && overrides[id] == nil {
             result[id] = delta

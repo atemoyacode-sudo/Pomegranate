@@ -16,6 +16,7 @@ import ArilsRig
 /// - A soft spring smooths the transitions; losing the target eases back to
 ///   frontal instead of snapping.
 struct QualityTurnModel {
+    var poseLimits: ValidatedPoseLimits
     /// |gazeX| toward the supported side below this stays frontal.
     var deadZone: Float = 0.3
     /// |gazeX| at which the turn saturates to the full profile.
@@ -29,6 +30,10 @@ struct QualityTurnModel {
 
     /// Current smoothed turn value (matches `QualityCharacterEngine.viewTurn`).
     var value: Float { spring.value }
+
+    init(poseLimits: ValidatedPoseLimits = .legacyDefault) {
+        self.poseLimits = poseLimits
+    }
 
     /// Advances the model. `gazeX` is the horizontal gaze target (-1...1,
     /// positive = viewer's right) or nil when nothing is being watched.
@@ -50,7 +55,11 @@ struct QualityTurnModel {
                 // No profile art exists here, but the frontal depth rig can
                 // safely cover the opposite small-angle range.
                 let magnitude = Interpolation.smoothstep(deadZone, fullTurnAt, -towardSupportedSide)
-                target = magnitude * -direction * 0.35
+                let positiveYaw = direction < 0
+                let validatedYaw = poseLimits.yawMagnitude(positive: positiveYaw)
+                let normalizedDepthLimit = 0.35
+                    * validatedYaw / max(0.0001, SupportedHeadPose.maximumYawDegrees)
+                target = magnitude * -direction * normalizedDepthLimit
             }
         } else {
             target = 0
@@ -65,7 +74,12 @@ struct QualityTurnModel {
         let target: Float
         if let gazeY, gazeY.isFinite {
             let sign: Float = gazeY < 0 ? -1 : 1
-            target = Interpolation.smoothstep(pitchDeadZone, fullPitchAt, abs(gazeY)) * sign
+            let available = sign < 0
+                ? abs(poseLimits.minimumPitchDegrees)
+                : poseLimits.maximumPitchDegrees
+            target = available > 0
+                ? Interpolation.smoothstep(pitchDeadZone, fullPitchAt, abs(gazeY)) * sign
+                : 0
         } else {
             target = 0
         }

@@ -33,7 +33,11 @@ public final class PettingLayer: MotionLayer {
         let tiltTarget: Float
         let sinkTarget: Float
 
-        if let petting = context.inputs.petting {
+        if let petting = context.inputs.petting,
+           petting.position.x.isFinite,
+           petting.position.y.isFinite,
+           petting.velocity.x.isFinite,
+           petting.velocity.y.isFinite {
             let speed = simd_length(petting.velocity)
             strokeWarmth = min(1, strokeWarmth + (0.6 + speed * 0.5) * dt)
             hairImpulse = Interpolation.clamp(petting.velocity.x * 0.4, -1.5...1.5)
@@ -43,6 +47,7 @@ public final class PettingLayer: MotionLayer {
             tiltTarget = Interpolation.clamp(petting.position.x * 7 + petting.velocity.x * 1.1, -10...10)
             sinkTarget = -0.3 * strokeWarmth
         } else {
+            hairImpulse = 0
             strokeWarmth = max(0, strokeWarmth - dt * 0.7)
             squashTarget = 0
             tiltTarget = 0

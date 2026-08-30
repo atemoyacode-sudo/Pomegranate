@@ -7,6 +7,18 @@ enum OllamaConnectionState: Equatable {
     case connected
 }
 
+enum LocalAIProvider: String, CaseIterable, Codable, Equatable, Hashable, Sendable {
+    case lmStudio
+    case ollama
+
+    var label: String {
+        switch self {
+        case .lmStudio: "LM Studio"
+        case .ollama: "Ollama"
+        }
+    }
+}
+
 enum OllamaModelSelectionStore {
     private static let key = "Pomegranate.Ollama.SelectedModel"
 
@@ -18,6 +30,35 @@ enum OllamaModelSelectionStore {
             } else {
                 UserDefaults.standard.removeObject(forKey: key)
             }
+        }
+    }
+}
+
+enum LMStudioModelSelectionStore {
+    private static let key = "Pomegranate.LMStudio.SelectedModel"
+
+    static var selectedModel: String? {
+        get { UserDefaults.standard.string(forKey: key) }
+        set {
+            if let newValue, !newValue.isEmpty {
+                UserDefaults.standard.set(newValue, forKey: key)
+            } else {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+        }
+    }
+}
+
+enum LocalAIError: LocalizedError {
+    case noModels(LocalAIProvider)
+    case noSelectedModel
+
+    var errorDescription: String? {
+        switch self {
+        case let .noModels(provider):
+            "\(provider.label) is connected, but no conversational models are available."
+        case .noSelectedModel:
+            "Select a local AI model before sending a message."
         }
     }
 }
@@ -44,30 +85,42 @@ final class OllamaSession {
     private(set) var connectionState: OllamaConnectionState = .disconnected
     private(set) var isLoading = false
     private(set) var models: [OllamaModel] = []
+    private(set) var activeProvider: LocalAIProvider?
+    private(set) var availableProviders: Set<LocalAIProvider> = []
     private(set) var responseText = ""
     private(set) var responseSpeech = OllamaSpeechMetadata.fallback
     private(set) var errorMessage: String?
     var selectedModel: String? {
         didSet {
             guard selectedModel != oldValue else { return }
-            OllamaModelSelectionStore.selectedModel = selectedModel
+            persistSelectedModel()
         }
     }
 
     private let client: OllamaClient
+    private let lmStudioClient: LMStudioClient?
     private var conversation: [OllamaChatMessage] = []
 
-    init(client: OllamaClient) {
+    init(client: OllamaClient, lmStudioClient: LMStudioClient? = nil) {
         self.client = client
-        selectedModel = OllamaModelSelectionStore.selectedModel
+        self.lmStudioClient = lmStudioClient
+        selectedModel = nil
     }
 
     convenience init() {
-        self.init(client: OllamaClient())
+        self.init(client: OllamaClient(), lmStudioClient: LMStudioClient())
     }
 
     var endpoint: URL {
+        activeProvider == .lmStudio ? (lmStudioClient?.endpoint ?? LMStudioClient.defaultEndpoint) : client.endpoint
+    }
+
+    var ollamaEndpoint: URL {
         client.endpoint
+    }
+
+    var lmStudioEndpoint: URL {
+        lmStudioClient?.endpoint ?? LMStudioClient.defaultEndpoint
     }
 
     static func resolvedModelName(
@@ -82,24 +135,49 @@ final class OllamaSession {
     func connect() async {
         connectionState = .connecting
         errorMessage = nil
+        availableProviders = []
 
-        do {
-            let availableModels = try await client.models()
-            models = availableModels
-            let preferredModel = OllamaModelSelectionStore.selectedModel ?? selectedModel
-            selectedModel = Self.resolvedModelName(
-                availableModels: availableModels,
-                preferredModel: preferredModel
-            )
-            connectionState = .connected
-
-            if availableModels.isEmpty {
-                errorMessage = OllamaClientError.noModels.localizedDescription
+        var lmStudioModels: [OllamaModel]?
+        var lmStudioFailure: Error?
+        if let lmStudioClient {
+            do {
+                lmStudioModels = try await lmStudioClient.models()
+                availableProviders.insert(.lmStudio)
+            } catch {
+                lmStudioFailure = error
             }
+        }
+
+        var ollamaModels: [OllamaModel]?
+        var ollamaFailure: Error?
+        do {
+            ollamaModels = try await client.models()
+            availableProviders.insert(.ollama)
         } catch {
+            ollamaFailure = error
+        }
+
+        // A usable LM Studio connection wins. Ollama remains the automatic fallback
+        // when LM Studio is stopped or has no conversational model.
+        if let lmStudioModels, !lmStudioModels.isEmpty {
+            activate(.lmStudio, models: lmStudioModels)
+        } else if let ollamaModels, !ollamaModels.isEmpty {
+            activate(.ollama, models: ollamaModels)
+        } else if let lmStudioModels {
+            activate(.lmStudio, models: lmStudioModels)
+            errorMessage = LocalAIError.noModels(.lmStudio).localizedDescription
+        } else if let ollamaModels {
+            activate(.ollama, models: ollamaModels)
+            errorMessage = LocalAIError.noModels(.ollama).localizedDescription
+        } else {
             models = []
+            activeProvider = nil
+            selectedModel = nil
             connectionState = .disconnected
-            errorMessage = userFacingMessage(for: error)
+            errorMessage = connectionFailureMessage(
+                lmStudioFailure: lmStudioFailure,
+                ollamaFailure: ollamaFailure
+            )
         }
     }
 
@@ -120,7 +198,7 @@ final class OllamaSession {
         }
         applyPersistedModelSelection()
         guard let selectedModel else {
-            errorMessage = OllamaClientError.noSelectedModel.localizedDescription
+            errorMessage = LocalAIError.noSelectedModel.localizedDescription
             return
         }
 
@@ -148,7 +226,7 @@ final class OllamaSession {
         ] + conversation + [userMessage]
 
         do {
-            let content = try await client.chat(model: selectedModel, messages: requestMessages)
+            let content = try await chat(model: selectedModel, messages: requestMessages)
             let reply = OllamaResponseParser.parse(content)
 
             responseText = reply.text
@@ -172,7 +250,7 @@ final class OllamaSession {
         }
     }
 
-    /// Pipelined variant of `send(...)`: streams plain-text tokens from Ollama and invokes
+    /// Pipelined variant of `send(...)`: streams plain-text tokens from the active local provider and invokes
     /// `onSentence` as soon as each complete sentence is available, so the caller can start
     /// text-to-speech before the full reply has finished generating. Throws on any failure
     /// (connection, decode, cancellation) instead of setting `errorMessage`, so the caller can
@@ -192,7 +270,7 @@ final class OllamaSession {
         try await waitUntilIdle()
         applyPersistedModelSelection()
         guard let selectedModel else {
-            throw OllamaClientError.noSelectedModel
+            throw LocalAIError.noSelectedModel
         }
 
         isLoading = true
@@ -219,7 +297,7 @@ final class OllamaSession {
         ] + conversation + [userMessage]
 
         var extractor = OllamaStreamingSentenceExtractor()
-        let content = try await client.chatStream(
+        let content = try await chatStream(
             model: selectedModel,
             messages: requestMessages
         ) { delta in
@@ -266,11 +344,85 @@ final class OllamaSession {
     }
 
     private func applyPersistedModelSelection() {
-        guard let preferredModel = OllamaModelSelectionStore.selectedModel,
+        guard let activeProvider,
+              let preferredModel = persistedModel(for: activeProvider),
               models.contains(where: { $0.name == preferredModel }) else {
             return
         }
         selectedModel = preferredModel
+    }
+
+    private func activate(_ provider: LocalAIProvider, models availableModels: [OllamaModel]) {
+        if activeProvider != nil, activeProvider != provider {
+            conversation = []
+        }
+        activeProvider = provider
+        models = availableModels
+        selectedModel = Self.resolvedModelName(
+            availableModels: availableModels,
+            preferredModel: persistedModel(for: provider)
+        )
+        connectionState = .connected
+    }
+
+    private func persistedModel(for provider: LocalAIProvider) -> String? {
+        switch provider {
+        case .lmStudio: LMStudioModelSelectionStore.selectedModel
+        case .ollama: OllamaModelSelectionStore.selectedModel
+        }
+    }
+
+    private func persistSelectedModel() {
+        switch activeProvider {
+        case .lmStudio:
+            LMStudioModelSelectionStore.selectedModel = selectedModel
+        case .ollama:
+            OllamaModelSelectionStore.selectedModel = selectedModel
+        case nil:
+            break
+        }
+    }
+
+    private func chat(model: String, messages: [OllamaChatMessage]) async throws -> String {
+        switch activeProvider {
+        case .lmStudio:
+            guard let lmStudioClient else { throw LMStudioClientError.invalidResponse }
+            return try await lmStudioClient.chat(model: model, messages: messages)
+        case .ollama:
+            return try await client.chat(model: model, messages: messages)
+        case nil:
+            throw LocalAIError.noSelectedModel
+        }
+    }
+
+    private func chatStream(
+        model: String,
+        messages: [OllamaChatMessage],
+        onDelta: @escaping (String) -> Void
+    ) async throws -> String {
+        switch activeProvider {
+        case .lmStudio:
+            guard let lmStudioClient else { throw LMStudioClientError.invalidResponse }
+            return try await lmStudioClient.chatStream(model: model, messages: messages, onDelta: onDelta)
+        case .ollama:
+            return try await client.chatStream(model: model, messages: messages, onDelta: onDelta)
+        case nil:
+            throw LocalAIError.noSelectedModel
+        }
+    }
+
+    private func connectionFailureMessage(
+        lmStudioFailure: Error?,
+        ollamaFailure: Error?
+    ) -> String {
+        let details = [
+            lmStudioFailure.map { "LM Studio: \(userFacingMessage(for: $0))" },
+            ollamaFailure.map { "Ollama: \(userFacingMessage(for: $0))" }
+        ].compactMap { $0 }
+        guard !details.isEmpty else {
+            return "Could not connect to LM Studio or Ollama."
+        }
+        return "Could not connect to LM Studio or Ollama. " + details.joined(separator: " ")
     }
 
     private func userFacingMessage(for error: Error) -> String {

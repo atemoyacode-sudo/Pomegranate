@@ -6,9 +6,10 @@ import Foundation
 /// underpaint planning. Keeping them in one place prevents the repair mask from
 /// covering less area than the renderer can reveal.
 public enum SupportedHeadPose {
-    public static let maximumYawDegrees: Float = 20
-    public static let maximumPitchDegrees: Float = 6
+    public static let maximumYawDegrees = ValidatedPoseLimits.legacyDefault.maximumYawDegrees
+    public static let maximumPitchDegrees = ValidatedPoseLimits.legacyDefault.maximumPitchDegrees
     public static let rotationParallaxStrength: Float = 0.5
+    public static let sweepPlan = PoseSweepPlan.supportedHead
 }
 
 /// Conservative rest-space coverage required behind the moving head.

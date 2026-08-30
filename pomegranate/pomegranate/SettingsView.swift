@@ -16,6 +16,7 @@ struct PomegranateSettingsView: View {
     @State private var agentPreferences = PomeAgentPreferenceStore.current
     @State private var ollamaPrompt = ""
     @State private var isCodexDisclosurePresented = false
+    @State private var isClaudeCodeDisclosurePresented = false
     @State private var isCheckingLaMa = false
     @State private var laMaStatusText: String?
     @State private var showLaMaSetupGuidance = false
@@ -23,6 +24,8 @@ struct PomegranateSettingsView: View {
     private var appearance: AppearanceMode = .system
     @AppStorage("Pomegranate.Agent.CodexDisclosureAccepted.v1")
     private var hasAcceptedCodexDisclosure = false
+    @AppStorage("Pomegranate.Agent.ClaudeCodeDisclosureAccepted.v1")
+    private var hasAcceptedClaudeCodeDisclosure = false
     @AppStorage(PetEvasionSettingsStore.enabledKey)
     private var isPetEvasionEnabled = PetEvasionSettingsStore.defaultEnabled
     @AppStorage(LaMaInpaintingSettingsStore.enabledKey)
@@ -245,13 +248,6 @@ struct PomegranateSettingsView: View {
             Section {
                 TextField("Server URL", text: $agentPreferences.codexServerURL, prompt: Text("ws://127.0.0.1:4500"))
 
-                HStack {
-                    TextField("Workspace folder", text: $agentPreferences.workspacePath)
-                    Button("Choose...") {
-                        chooseAgentWorkspace()
-                    }
-                }
-
                 LabeledContent("Run Codex locally before using external mode.") {
                     Button {
                         if hasAcceptedCodexDisclosure {
@@ -280,6 +276,58 @@ struct PomegranateSettingsView: View {
                 }
             } header: {
                 Text("Codex App Server")
+            }
+
+            Section {
+                TextField(
+                    "Bridge URL",
+                    text: $agentPreferences.claudeCodeBridgeURL,
+                    prompt: Text("http://127.0.0.1:4510")
+                )
+
+                LabeledContent("Run the local bridge before choosing Claude Code.") {
+                    Button {
+                        if hasAcceptedClaudeCodeDisclosure {
+                            copyClaudeCodeStartCommand()
+                        } else {
+                            isClaudeCodeDisclosurePresented = true
+                        }
+                    } label: {
+                        Label("Copy start command", systemImage: "doc.on.doc")
+                    }
+                    .controlSize(.small)
+                }
+                .alert(
+                    "Connect Pomegranate to Claude Code?",
+                    isPresented: $isClaudeCodeDisclosurePresented
+                ) {
+                    Button("Cancel", role: .cancel) {}
+                    Button("I Understand and Copy") {
+                        hasAcceptedClaudeCodeDisclosure = true
+                        copyClaudeCodeStartCommand()
+                    }
+                } message: {
+                    Text(
+                        "Claude Code may send your messages and selected workspace context to Anthropic services and can use your Claude plan or API billing. The local bridge asks Pomegranate before unresolved commands or file operations run. On-device mode does not use this connection. Copying the command does not connect until you run it and choose Claude Code in Pomegranate."
+                    )
+                }
+            } header: {
+                Text("Claude Code Bridge")
+            } footer: {
+                Text("Requires an installed and authenticated Claude Code CLI. The bridge listens only on this Mac and does not store API credentials.")
+            }
+
+            Section {
+                HStack {
+                    TextField("Workspace folder", text: $agentPreferences.workspacePath)
+                    Button("Choose...") {
+                        chooseAgentWorkspace()
+                    }
+                }
+            } header: {
+                Text("External agent workspace")
+            } footer: {
+                Text("Codex and Claude Code receive this folder as their working directory. Choose only a workspace you intend to share with the selected service.")
             }
 
             localAISection
@@ -313,7 +361,7 @@ struct PomegranateSettingsView: View {
                 .disabled(ollama.connectionState == .connecting || ollama.isLoading)
 
                 if ollama.models.isEmpty {
-                    Text("Start Ollama and install a model to continue.")
+                    Text("Start LM Studio or Ollama and install a model to continue.")
                         .foregroundStyle(.secondary)
                 } else {
                     Picker("Model", selection: $ollama.selectedModel) {
@@ -326,14 +374,21 @@ struct PomegranateSettingsView: View {
                 }
             }
 
+            if ollama.activeProvider == .lmStudio {
+                LabeledContent("Acceleration") {
+                    Text("Managed by LM Studio")
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             HStack {
                 TextField("Say something to Pomegranate", text: $ollamaPrompt)
                     .onSubmit {
-                        sendToOllama()
+                        sendToLocalAI()
                     }
 
                 Button {
-                    sendToOllama()
+                    sendToLocalAI()
                 } label: {
                     if ollama.isLoading {
                         ProgressView()
@@ -348,7 +403,7 @@ struct PomegranateSettingsView: View {
                         || ollama.selectedModel == nil
                         || ollama.isLoading
                 )
-                .accessibilityLabel("Send to Ollama")
+                .accessibilityLabel("Send to local AI")
             }
 
             if let errorMessage = ollama.errorMessage {
@@ -363,7 +418,9 @@ struct PomegranateSettingsView: View {
         } header: {
             Text("Local AI")
         } footer: {
-            Text("Ollama at \(ollama.endpoint.absoluteString)")
+            Text(
+                "LM Studio at \(ollama.lmStudioEndpoint.absoluteString) • Ollama at \(ollama.ollamaEndpoint.absoluteString)\nLM Studio is preferred when both have conversational models. DFlash, DSpark, and MTP follow the model's load settings in LM Studio when supported."
+            )
         }
     }
 
@@ -374,7 +431,7 @@ struct PomegranateSettingsView: View {
         case .connecting:
             "Connecting"
         case .connected:
-            "Connected"
+            ollama.activeProvider.map { "Connected — \($0.label)" } ?? "Connected"
         }
     }
 
@@ -389,7 +446,7 @@ struct PomegranateSettingsView: View {
         }
     }
 
-    private func sendToOllama() {
+    private func sendToLocalAI() {
         let prompt = ollamaPrompt
         ollamaPrompt = ""
         Task {
@@ -404,9 +461,21 @@ struct PomegranateSettingsView: View {
     private func copyCodexStartCommand() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(
-            "codex app-server --listen \(agentPreferences.codexServerURL)",
+            "codex app-server --listen \(shellQuoted(agentPreferences.codexServerURL))",
             forType: .string
         )
+    }
+
+    private func copyClaudeCodeStartCommand() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(
+            "python3 scripts/claude_code_bridge.py --listen \(shellQuoted(agentPreferences.claudeCodeBridgeURL))",
+            forType: .string
+        )
+    }
+
+    private func shellQuoted(_ value: String) -> String {
+        "'\(value.replacingOccurrences(of: "'", with: "'\\''"))'"
     }
 
     private func chooseAgentWorkspace() {
